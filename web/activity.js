@@ -104,6 +104,12 @@ window.createRequestMonitor = function (api) {
     $("body").append(section);
   }
 
+  function rawBlock(label, text, cls = "") {
+    const section = node("div", "act-block act-raw " + cls);
+    section.append(node("strong", "", label), node("pre", "act-raw-text", text || "没有可显示的完整 JSON。"));
+    $("body").append(section);
+  }
+
   function drawDetail(note = "") {
     const d = detail;
     $("empty").hidden = !!selected;
@@ -130,8 +136,10 @@ window.createRequestMonitor = function (api) {
     if (view === "read") {
       for (const turn of d.turns) block(`${turn.role} · ${turn.chars} 字符`, turn.text);
       if (!d.turns.length) block("请求", "没有可显示的文本。工具调用与结果请查看「工具活动」。");
-      if (d.reasoning) block("思考", d.reasoning);
+      if (d.input_raw) rawBlock("原始请求 JSON", d.input_raw);
+      if (d.reasoning_raw) rawBlock("完整思考", d.reasoning_raw);
       block("回答", d.output || (live(d) ? "完成后显示脱敏文本。" : "引擎未返回可显示的回答文本。"), "answer");
+      if (d.response_raw) rawBlock("原始响应 JSON", d.response_raw);
     } else if (view === "tools") {
       const kinds = { history: "请求历史 · 调用意图", result: "请求历史 · 客户端回传", call: "本次响应 · 调用意图", pending: "生成预览 · 尚未完成" };
       if (d.calls_limited || d.tools_limited) {
@@ -154,10 +162,13 @@ window.createRequestMonitor = function (api) {
         (historyNote ? "无可显示的完整请求体。" : "无法解析，省略正文。"));
       block("生成参数", stats(d.request) || "未提供");
       block("消息预览", d.turns.map(t => `${t.role} · ${t.text}`).join("\n\n") || "无可见消息");
+      rawBlock("原始请求 JSON", d.input_raw);
     } else {
       block(responseModel(d), d.response_parsed ? `响应体 JSON${d.response_size ? " · " + d.response_size + " 字符" : ""}` :
         (live(d) ? "等待完整响应。" : "没有可解析的完整响应体。"));
       block("输出", d.output || "无可见文本", "answer");
+      rawBlock("原始响应 JSON", d.response_raw);
+      if (d.reasoning_raw) rawBlock("完整思考", d.reasoning_raw);
       block("完成时间", time(d.end, true));
       block("首 token 延迟", `${d.first_token == null ? "未提供" : d.first_token + " s"}\n从引擎记录请求开始计时，首个片段可能是思考或工具调用，可见回答可能更晚。`);
       block("用量与计时", [stats(d.usage), timingStats(d.timings)].filter(Boolean).join("\n") || "未提供");

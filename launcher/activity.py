@@ -75,6 +75,22 @@ def _parse(x):
     return _obj(x)
 
 
+def _raw_json(value):
+    """Render the monitor's complete JSON payload for the selected record."""
+    if value in (None, ""):
+        return ""
+    parsed = value
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+        except (ValueError, RecursionError):
+            return value
+    try:
+        return json.dumps(parsed, ensure_ascii=False, indent=2)
+    except (TypeError, ValueError, RecursionError):
+        return ""
+
+
 def _safe(value, key, *, name=False, model=False):
     value = _text(value)
     if not value:
@@ -244,6 +260,8 @@ def _reply(response):
 def detail(row, key):
     out = summary(row, key)
     complete = out["state"] in ("completed", "error")
+    input_raw = "" if row.get("input_truncated") else _raw_json(row.get("input"))
+    response_raw = "" if row.get("response_truncated") else _raw_json(row.get("response"))
     # Never infer an alias from the input, stream fragments or the current engine.
     response = _parse(row.get("response")) if complete and not row.get("response_truncated") else {}
     if not _assistant_message(response):
@@ -271,6 +289,7 @@ def detail(row, key):
                             parameters=len(_items(tool.get("params")))))
     answer, reasoning = _reply(response)
     error = row.get("error") or response.get("error")
+    reasoning_raw = _text(row.get("reasoning")) or reasoning
     truncated = [k for k in ("input", "output", "response", "reasoning") if row.get(k + "_truncated")]
     for field, items, cap in (("tools", tools, MAX_TOOLS), ("tool_calls", calls, MAX_CALLS)):
         if row.get(field + "_truncated") or len(items) > cap:
@@ -295,6 +314,9 @@ def detail(row, key):
         error=_safe(_obj(error).get("message") or error, key),
         output=_safe(row.get("output") or answer, key) if complete and "output" not in truncated else "",
         reasoning=_safe(row.get("reasoning") or reasoning, key) if complete and "reasoning" not in truncated else "",
+        input_raw=input_raw,
+        response_raw=response_raw,
+        reasoning_raw=reasoning_raw if complete and "reasoning" not in truncated else "",
         input_size=len(_text(row.get("input"))), response_size=len(_text(row.get("response"))),
         input_parsed=bool(req), response_parsed=bool(response),
         format=fmt if fmt in ("text", "json_schema", "json_object") else None,

@@ -19,7 +19,7 @@
 <link rel="icon" href="icon.ico" sizes="any">
 <link rel="icon" type="image/png" sizes="256x256" href="icon-256.png">
 <link rel="apple-touch-icon" href="icon-256.png">
-<link rel="stylesheet" href="style.css?v=0.3.11.6">
+<link rel="stylesheet" href="style.css?v=0.3.11.6-gpu-track-4">
 <link rel="stylesheet" href="activity.css">
 <link rel="stylesheet" href="run-config.css">
 <link rel="stylesheet" href="service.css">
@@ -57,7 +57,7 @@
         <polygon points="32.00,23.90 39.01,27.95 39.01,36.05 32.00,40.10 24.99,36.05 24.99,27.95" fill="url(#basalt-core)"/>
         <polygon points="28.60,26.40 38.60,32.00 28.60,37.60" fill="#0e1114"/>
     </svg>
-
+     
       <div>
         <div class="brand-name">Basalt</div>
         <div class="brand-sub"><span>启动器</span> v<span id="brand-app-ver">—</span></div>
@@ -171,9 +171,9 @@
         </div>
 
         <div class="grid2">
-          <div class="card">
+          <div class="card gpu-panel">
             <div class="card-head"><span>显存</span><span class="hint" id="ov-vram-text">—</span></div>
-            <div class="bar"><i id="ov-vram-bar"></i></div>
+            <div class="bar gpu-percent"><i id="ov-vram-bar"></i></div>
             <div class="card-head mt"><span>内存</span><span class="hint" id="ov-ram-text">—</span></div>
             <div class="bar"><i class="ram" id="ov-ram-bar"></i></div>
             <div class="gpu-list" id="ov-gpus"></div>
@@ -642,7 +642,7 @@
           <section class="card act-detail">
             <div id="act-empty" class="empty">
               <div class="empty-title">选择一条请求查看详情</div>
-              <div class="empty-sub">点击后才读取该请求的脱敏内容、响应和工具活动。</div>
+              <div class="empty-sub">点击后才读取该请求的 JSON、思考内容、响应和工具活动。</div>
             </div>
             <div id="act-selected" hidden>
               <div class="act-toolbar">
@@ -654,14 +654,14 @@
               <div id="act-tabs" class="act-tabs" aria-label="请求详情">
                 <button data-view="read">阅读</button>
                 <button data-view="tools">工具活动 <b></b></button>
-                <button data-view="input">请求</button>
-                <button data-view="response">响应</button>
+                <button data-view="input">请求 JSON</button>
+                <button data-view="response">响应 JSON</button>
               </div>
               <div id="act-body"></div>
             </div>
           </section>
         </div>
-        <div class="hint">仅本机只读 · 包含同一引擎收到的其他客户端请求。只显示引擎仍保留的对话记录，重启或清理可能使记录消失。详情省略敏感字段、工具参数原文及工具返回内容。</div>
+        <div class="hint">仅本机只读 · 包含同一引擎收到的其他客户端请求。只显示引擎仍保留的对话记录，重启或清理可能使记录消失。选中记录后可查看原始请求 JSON、完整思考和原始响应 JSON。</div>
       </section>
 
       <!-- ================= 监测 ================= -->
@@ -698,12 +698,12 @@
             <div class="meter-foot" id="hw-net-foot">—</div>
             <canvas class="spark chart" id="net-chart" height="56"></canvas>
           </div>
-          <div class="card meter">
+          <div class="card meter gpu-panel">
             <div class="card-head"><span>GPU 负载</span><span class="hint" id="hw-gpu-meta">—</span></div>
             <div class="hw-gpu-list" id="hw-gpu-load-list"></div>
             <canvas class="spark chart" id="gpu-load-chart" height="56"></canvas>
           </div>
-          <div class="card meter">
+          <div class="card meter gpu-panel">
             <div class="card-head"><span>GPU 显存</span><span class="hint" id="hw-vram-meta">—</span></div>
             <div class="hw-gpu-list" id="hw-gpu-vram-list"></div>
             <canvas class="spark chart" id="gpu-vram-chart" height="56"></canvas>

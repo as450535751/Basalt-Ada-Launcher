@@ -23,6 +23,7 @@ WEBVIEW2_KEYS = [
     (r"SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}", "pv"),
     (r"Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}", "pv"),
 ]
+_WEBVIEW_RESTORE_CALLBACKS: dict[int, object] = {}
 
 
 def log(message: str) -> None:
@@ -365,6 +366,12 @@ def focus_window(hwnd) -> bool:
                 user32.SwitchToThisWindow(hwnd, True)
             except Exception:      # noqa: BLE001
                 pass
+        callback = _WEBVIEW_RESTORE_CALLBACKS.get(int(hwnd))
+        if callback is not None:
+            try:
+                callback()
+            except Exception as exc:      # noqa: BLE001
+                log(f"恢复 WebView2 失败：{exc}")
         try:
             user32.FlashWindow(hwnd, True)
         except Exception:      # noqa: BLE001
@@ -518,6 +525,15 @@ def open_native(url: str, settings: dict, start_in_tray: bool = False) -> None:
 
     # ---------- 关闭窗口：询问 / 退出并停止引擎 / 最小化到托盘 ----------
     closing_state = {"exiting": False, "hwnd": 0}
+    webview_suspend = {
+        "hidden": False,
+        "inflight": False,
+        "suspended": False,
+        "resume_requested": False,
+        "unsupported_logged": False,
+        "webview_hidden": False,
+        "hide_window_pending": False,
+    }
     tray = None
 
     def _window_handle() -> int:
@@ -526,17 +542,248 @@ def open_native(url: str, settings: dict, start_in_tray: bool = False) -> None:
             closing_state["hwnd"] = hwnd
         return hwnd
 
+    def _webview_native():
+        """返回 pywebview 的 WinForms 宿主和 Edge WebView2 控件。"""
+        try:
+            native = getattr(window, "native", None)
+            browser = getattr(native, "browser", None)
+            webview = getattr(browser, "webview", None)
+            core = getattr(webview, "CoreWebView2", None)
+            return native, browser, core
+        except Exception:
+            return None, None, None
+
+    def _on_webview_ui(callback) -> bool:
+        """把 CoreWebView2 操作切回 WinForms UI 线程。"""
+        native, _, _ = _webview_native()
+        if native is None:
+            return False
+        try:
+            if bool(getattr(native, "InvokeRequired", False)):
+                from System import Action
+                begin_invoke = getattr(native, "BeginInvoke", None)
+                if callable(begin_invoke):
+                    begin_invoke(Action(callback))
+                else:
+                    from System import Func, Type
+                    native.Invoke(Func[Type](callback))
+            else:
+                callback()
+            return True
+        except Exception as exc:      # noqa: BLE001
+            log(f"WebView2 暂停/恢复调度失败：{exc}")
+            return False
+
+    def _set_webview_visible(visible: bool) -> bool:
+        """在 WinForms UI 线程切换 WebView2 控件可见性。"""
+        try:
+            _, _, _ = _webview_native()
+            native = getattr(window, "native", None)
+            browser = getattr(native, "browser", None)
+            webview = getattr(browser, "webview", None)
+            if webview is None:
+                log(f"设置 WebView2 控件可见性失败：控件尚未就绪（{visible=})")
+                return False
+            webview.Visible = bool(visible)
+            log("WebView2 控件已显示" if visible else "WebView2 控件已隐藏")
+            return True
+        except Exception as exc:      # noqa: BLE001
+            log(f"设置 WebView2 控件可见性失败（{visible=}）：{exc}")
+            return False
+
+    def _suspend_api_unavailable() -> None:
+        if not webview_suspend["unsupported_logged"]:
+            webview_suspend["unsupported_logged"] = True
+            log("当前 WebView2 Runtime 不支持暂停，保留原有托盘隐藏行为")
+
+    def _finish_suspend(task) -> None:
+        """在 WebView2 任务完成后更新状态；失败不能冒泡到托盘或 UI 线程。"""
+        try:
+            if bool(getattr(task, "IsCanceled", False)):
+                log("WebView2 暂停已取消，保留原有托盘隐藏行为")
+                result = False
+            elif bool(getattr(task, "IsFaulted", False)):
+                log(f"WebView2 暂停失败：{getattr(task, 'Exception', '')}")
+                result = False
+            else:
+                result = bool(getattr(task, "Result", False))
+                if not result:
+                    log("WebView2 Runtime 未接受暂停请求，保留原有托盘隐藏行为")
+        except Exception as exc:      # noqa: BLE001
+            log(f"读取 WebView2 暂停结果失败：{exc}")
+            result = False
+
+        webview_suspend["inflight"] = False
+        webview_suspend["suspended"] = result
+        if result:
+            try:
+                _, _, core = _webview_native()
+                status = getattr(core, "IsSuspended", "unknown")
+                log(f"WebView2 已暂停（IsSuspended={status}）")
+            except Exception as exc:      # noqa: BLE001
+                log(f"WebView2 已暂停（状态读取失败：{exc}）")
+        if (result and webview_suspend["resume_requested"]
+                and not closing_state["exiting"]):
+            webview_suspend["resume_requested"] = False
+            _resume_webview_ui()
+        _hide_window_after_suspend()
+
+    def _attach_suspend_completion(task, browser) -> None:
+        """绑定兼容 pywebview/pythonnet 的 .NET Task 完成回调。"""
+        try:
+            from System import Action, Boolean
+            from System.Threading.Tasks import Task
+            callback = Action[Task[Boolean]](
+                lambda completed: _on_webview_ui(lambda: _finish_suspend(completed))
+            )
+            scheduler = getattr(browser, "syncContextTaskScheduler", None)
+            if scheduler is not None:
+                task.ContinueWith(callback, scheduler)
+            else:
+                task.ContinueWith(callback)
+        except Exception:
+            # 某些旧 pythonnet 版本不能构造泛型委托，仍尝试让 .NET 观察任务。
+            try:
+                task.ContinueWith(
+                    lambda completed: _on_webview_ui(lambda: _finish_suspend(completed))
+                )
+            except Exception as exc:      # noqa: BLE001
+                webview_suspend["inflight"] = False
+                log(f"绑定 WebView2 暂停回调失败：{exc}")
+
+    def _suspend_webview_for_tray(force: bool = False, attempt: int = 0) -> None:
+        """隐藏到托盘后异步暂停 WebView2，不能阻塞关闭事件。"""
+        if closing_state["exiting"] or (force and not webview_suspend["hidden"]):
+            return
+        if not force and webview_suspend["hidden"]:
+            return
+        if not force:
+            webview_suspend["hidden"] = True
+        webview_suspend["resume_requested"] = False
+        if webview_suspend["inflight"] or webview_suspend["suspended"]:
+            return
+        if not webview_suspend["webview_hidden"]:
+            if not _set_webview_visible(False):
+                log("WebView2 控件隐藏失败，跳过暂停请求")
+                return
+            webview_suspend["webview_hidden"] = True
+        _, browser, core = _webview_native()
+        if core is None:
+            if attempt < 20:
+                timer = threading.Timer(
+                    0.25,
+                    lambda: _on_webview_ui(
+                        lambda: _suspend_webview_for_tray(True, attempt + 1)
+                    ),
+                )
+                timer.daemon = True
+                timer.start()
+            else:
+                log("WebView2 Core 尚未就绪，保留原有托盘隐藏行为")
+                _hide_window_after_suspend()
+            return
+        try:
+            try_suspend = getattr(core, "TrySuspendAsync", None)
+        except Exception:
+            try_suspend = None
+        if not callable(try_suspend):
+            _suspend_api_unavailable()
+            return
+        webview_suspend["inflight"] = True
+        try:
+            task = try_suspend()
+            _attach_suspend_completion(task, browser)
+        except Exception as exc:      # noqa: BLE001
+            webview_suspend["inflight"] = False
+            log(f"调用 WebView2 暂停失败：{exc}")
+            _hide_window_after_suspend()
+
+    def _hide_window_after_suspend() -> None:
+        """暂停任务结束后再隐藏 WinForms 父窗口，避免控件被释放。"""
+        if not webview_suspend["hide_window_pending"]:
+            return
+        webview_suspend["hide_window_pending"] = False
+        hwnd = _window_handle()
+        if hwnd:
+            ctypes.windll.user32.ShowWindow(hwnd, 0)      # SW_HIDE
+        log("窗口已最小化到系统托盘")
+
+    def _queue_suspend_after_closing() -> None:
+        """关闭事件取消后，保持控件有效并异步暂停，再隐藏父窗口。"""
+        webview_suspend["hide_window_pending"] = True
+        _suspend_webview_for_tray()
+        if not webview_suspend["inflight"]:
+            _hide_window_after_suspend()
+
+    def _resume_webview_ui() -> None:
+        """在 WinForms UI 线程恢复 WebView2；恢复失败不影响窗口显示。"""
+        if closing_state["exiting"]:
+            return
+        webview_suspend["hidden"] = False
+        webview_suspend["hide_window_pending"] = False
+        _set_webview_visible(True)
+        webview_suspend["webview_hidden"] = False
+        if webview_suspend["inflight"]:
+            webview_suspend["resume_requested"] = True
+            return
+        if not webview_suspend["suspended"]:
+            return
+        webview_suspend["resume_requested"] = False
+        _, _, core = _webview_native()
+        if core is None:
+            log("WebView2 Core 尚未就绪，保留原有窗口恢复行为")
+            return
+        try:
+            resume = getattr(core, "Resume", None)
+        except Exception:
+            resume = None
+        if not callable(resume):
+            _suspend_api_unavailable()
+            return
+        try:
+            resume()
+            webview_suspend["suspended"] = False
+            try:
+                status = getattr(core, "IsSuspended", "unknown")
+                log(f"WebView2 已恢复（IsSuspended={status}）")
+            except Exception as exc:      # noqa: BLE001
+                log(f"WebView2 已恢复（状态读取失败：{exc}）")
+        except Exception as exc:      # noqa: BLE001
+            log(f"调用 WebView2 恢复失败：{exc}")
+
+    def _restore_webview_ui() -> None:
+        """在 WinForms UI 线程先恢复宿主，再显示控件并恢复 Core。"""
+        try:
+            window.show()
+        except Exception as exc:      # noqa: BLE001
+            log(f"从托盘恢复窗口失败：{exc}")
+        _resume_webview_ui()
+
+    def _resume_webview() -> None:
+        if not _on_webview_ui(_resume_webview_ui):
+            log("WebView2 恢复请求未能调度到 UI 线程")
+
+    def _retry_initial_suspend(attempt: int = 0) -> None:
+        if closing_state["exiting"] or not start_in_tray or pending_show:
+            return
+        if _on_webview_ui(
+                lambda: _suspend_webview_for_tray(True, attempt)):
+            return
+        if attempt < 20:
+            timer = threading.Timer(0.25, lambda: _retry_initial_suspend(attempt + 1))
+            timer.daemon = True
+            timer.start()
+
     def _restore_from_tray() -> None:
+        log("收到托盘打开请求")
         hwnd = closing_state.get("hwnd") or _window_handle()
         if hwnd:
             u32 = ctypes.windll.user32
             u32.ShowWindow(hwnd, 9)       # SW_RESTORE
             u32.ShowWindow(hwnd, 5)       # SW_SHOW
             u32.SetForegroundWindow(hwnd)
-        try:
-            window.show()
-        except Exception as exc:      # noqa: BLE001
-            log(f"从托盘恢复窗口失败：{exc}")
+        if not _on_webview_ui(_restore_webview_ui):
+            _resume_webview()
 
     def _exit_from_tray() -> None:
         closing_state["exiting"] = True
@@ -595,10 +842,10 @@ def open_native(url: str, settings: dict, start_in_tray: bool = False) -> None:
             try:
                 t = _ensure_tray()
                 if t.show():
-                    hwnd = _window_handle()
-                    if hwnd:
-                        ctypes.windll.user32.ShowWindow(hwnd, 0)      # SW_HIDE
-                    log("窗口已最小化到系统托盘")
+                    # WebView2 要求先让控件本身不可见，再暂停 Core；若先隐藏
+                    # WinForms 父窗口，某些 Runtime/pywebview 组合会在暂停时
+                    # 把控件视为已释放，导致 TrySuspendAsync 失败。
+                    _queue_suspend_after_closing()
                     return False
             except Exception as exc:      # noqa: BLE001
                 log(f"最小化到托盘失败：{exc}")
@@ -635,6 +882,9 @@ def open_native(url: str, settings: dict, start_in_tray: bool = False) -> None:
         hwnd = _own_window(include_hidden=True)
         if hwnd:
             closing_state["hwnd"] = hwnd
+            _WEBVIEW_RESTORE_CALLBACKS[hwnd] = _resume_webview
+        if start_in_tray and not pending_show:
+            _retry_initial_suspend()
         if pending_show:
             try:
                 window.show()
@@ -648,6 +898,8 @@ def open_native(url: str, settings: dict, start_in_tray: bool = False) -> None:
         else:
             wv.start(private_mode=False, storage_path=str(storage), func=func)
     finally:
+        if closing_state.get("hwnd"):
+            _WEBVIEW_RESTORE_CALLBACKS.pop(closing_state["hwnd"], None)
         if tray is not None:
             tray.stop()
         stop.set()
