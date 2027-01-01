@@ -57,24 +57,28 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/BasaltLauncher-v*-windows-x64.zip
-            dist/SHA256SUMS.txt
+            release/BasaltLauncher-Ada.exe
+            release/BasaltLauncher-Ada-v0.3.11.6-ada.1-windows-x64.zip
+            release/SHA256SUMS.txt
           generate_release_notes: true
           body: |
-            解压即用：`BasaltLauncher-v<版本>-windows-x64.zip`（内置 Python 运行时的单文件 exe，未签名）。
+            Basalt-Ada 兼容版，面向 Windows x64 NVIDIA Ada Lovelace（sm_89）。
+
+            本版包含 GPU 面板无边框修复，默认接入 Basalt-Ada。解压即用：
+            `BasaltLauncher-Ada-v0.3.11.6-ada.1-windows-x64.zip`
 
             压缩包内容：
 
             ```
-            BasaltLauncher\
-            ├─ BasaltLauncher.exe
+            BasaltLauncher-Ada\
+            ├─ BasaltLauncher-Ada.exe
             ├─ data\        （空目录，运行时写入配置/日志）
             └─ engines\     （空目录，引擎版本装在这里）
             ```
 
             校验下载：
             ```powershell
-            Get-FileHash .\BasaltLauncher-v<版本>-windows-x64.zip -Algorithm SHA256
+            Get-FileHash .\BasaltLauncher-Ada-v0.3.11.6-ada.1-windows-x64.zip -Algorithm SHA256
             ```
             与附件里的 `SHA256SUMS.txt` 对比。
 
