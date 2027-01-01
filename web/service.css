@@ -1,0 +1,32 @@
+/* 保留两种版本各自的标签；窄窗口时把服务和本地版本分为两行。 */
+.topbar-right,.engine-versions{min-width:0}
+.topbar-title,#top-state{flex-shrink:0}
+.engine-versions{display:flex;gap:6px}
+.engine-versions .chip{min-width:0;max-width:28vw}
+.engine-versions [hidden],.request-target[hidden]{display:none}
+.hero-name:has(#ov-engine-name){flex-wrap:wrap;white-space:normal}
+#ov-engine-ver,.request-target,#chat-model{overflow-wrap:anywhere}
+.request-target{
+  display:flex;align-items:center;flex-wrap:wrap;gap:6px 10px;min-width:0;
+  margin:8px 0;color:var(--muted);font-size:12px;
+}
+.request-target select{
+  min-width:0;max-width:100%;padding:5px 9px;border-radius:7px;border:1px solid var(--line);
+  background:var(--card);color:var(--text);font:inherit;text-overflow:ellipsis;
+}
+.request-target select:disabled{opacity:1;background:var(--surface-3)}
+.request-target select:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.chat-card .card-head,.chat-card .head-actions{flex-wrap:wrap;min-width:0}
+.chat-card .request-target{margin:0 0 10px}
+#ov-residents{margin-top:4px}
+#ov-residents:empty{display:none}
+@media(max-width:1150px){
+  .engine-versions{flex-direction:column;gap:1px}
+  .engine-versions .chip{max-width:36vw;padding:2px 9px;font-size:11px}
+}
+@media(max-width:560px){
+  .topbar{height:auto;flex:0 0 auto;flex-wrap:wrap;gap:5px;padding:6px 10px}
+  .topbar-right{flex:1 1 auto;flex-wrap:wrap;justify-content:space-between;gap:5px}
+  .engine-versions .chip{max-width:100%;white-space:normal;overflow-wrap:anywhere}
+  .topbar-title{font-size:13px}
+}

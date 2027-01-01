@@ -1,0 +1,11 @@
+#run-vision-box[hidden], #run-kvres-box[hidden], #run-diff[hidden] { display: none; }
+#run-review-status, #run-check-error { white-space: pre-line; overflow-wrap: anywhere; }
+#run-review-status[data-blocked="true"], .run-diff-table [data-source="unsupported"] { color: var(--fail); }
+.run-diff-table { width: 100%; table-layout: fixed; border-collapse: collapse; font-size: 12px; }
+.run-diff-table th, .run-diff-table td {
+  border-bottom: 1px solid var(--line-soft); padding: 7px 4px; vertical-align: top;
+  text-align: left; overflow-wrap: anywhere; white-space: normal;
+}
+.run-diff-table th:first-child { width: 32%; }
+.run-diff-table [data-source="override"] { color: var(--accent-dark); font-weight: 600; }
+.run-diff-table [data-source="default"] { color: var(--muted); }
