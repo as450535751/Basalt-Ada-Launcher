@@ -23,6 +23,10 @@ Since 0.3.0 the UI runs in a **WebView2 window**: no extra Edge instance, no bro
 
 ## Install
 
+### Basalt-Ada compatibility release
+
+The compatibility release for NVIDIA Ada Lovelace (sm_89) is **[v0.3.11.6-ada.1](https://github.com/as450535751/basalt-ada-launcher/releases/tag/v0.3.11.6-ada.1)**. It includes the borderless GPU panel fix and uses Basalt-Ada by default. Download `BasaltLauncher-Ada-v0.3.11.6-ada.1-windows-x64.zip` from the Release assets, extract it, and run `BasaltLauncher-Ada\BasaltLauncher-Ada.exe`. Use `SHA256SUMS.txt` to verify the exe and portable archive.
+
 Latest: **[v0.3.11](https://github.com/Hjialiang/basalt-launcher/releases/latest)**
 
 1. Download `BasaltLauncher-v0.3.11-windows-x64.zip`

@@ -23,6 +23,10 @@
 
 ## 下载安装
 
+### Basalt-Ada 兼容版
+
+针对 NVIDIA Ada Lovelace（sm_89）的兼容版 Release：**[v0.3.11.6-ada.1](https://github.com/as450535751/basalt-ada-launcher/releases/tag/v0.3.11.6-ada.1)**。该版本包含 GPU 面板无边框修复，默认接入 Basalt-Ada；请下载 Release 附件里的 `BasaltLauncher-Ada-v0.3.11.6-ada.1-windows-x64.zip`，解压后运行 `BasaltLauncher-Ada\BasaltLauncher-Ada.exe`。`SHA256SUMS.txt` 可用于核对 exe 与便携包完整性。
+
 最新版本：**[v0.3.11](https://github.com/Hjialiang/basalt-launcher/releases/latest)**
 
 1. 下载 `BasaltLauncher-v0.3.11-windows-x64.zip`

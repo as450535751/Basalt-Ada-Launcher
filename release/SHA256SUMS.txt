@@ -1,0 +1,2 @@
+0addf3aafa7e1e8443b7959aefd888ae1ede4dc22603cbd4549ebbe21f69ccc7  BasaltLauncher-Ada.exe
+28bc6527577fa7c215abc77e6e959c9e56832cecc8d13a6d702f2d73c3ce4c31  BasaltLauncher-Ada-v0.3.11.6-ada.1-windows-x64.zip
