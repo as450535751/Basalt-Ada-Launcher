@@ -1,7 +1,10 @@
-"""Bounded, read-only projections of Basalt's per-model request monitor.
+"""Bounded, read-only views of Basalt's per-model request monitor.
 
-Never pass through arbitrary JSON, a tool's arguments, or its output.
-Only a user-selected request produces a detail view.
+Summary and interpreted detail fields are narrow projections. A user-selected
+request may also expose the monitor's complete request and response payloads in
+the explicitly named ``*_raw`` fields. Those raw fields stay behind the
+loopback check, the selected-record check, and the monitor read limits below;
+they must never be added to the summary or log paths.
 """
 from __future__ import annotations
 
@@ -24,6 +27,7 @@ MAX_ROWS = 300
 MAX_TOOLS = 128
 MAX_CALLS = 64
 MAX_EVENTS = 128
+MAX_TURN_CHARS = 1000
 _SLOTS = threading.BoundedSemaphore(3)
 _FORMAT_ERRORS = (ValueError, TypeError, KeyError, AttributeError, RecursionError)
 # Reject the whole field before shortening it, including multi-line credentials.
@@ -32,6 +36,21 @@ _PRIVATE = re.compile(
     r"[\x00-\x08\x0b-\x1f\x7f]|[a-z0-9+_-]{15,}\.[a-z0-9+_-]{8,}",
     re.I,
 )
+# The log filter also matches "auth" in "author" and Markdown heading text
+# such as "# Header". Exempt only those words, never the known key or values.
+_PROSE = re.compile(r"\bauthors?\b|^ {0,3}#{1,6}[ \t]+header(?=[ \t]*(?:\d+[ \t]*)?\r?$)", re.I | re.M)
+# In addition to privacy.sensitive, cover quoted credential fields, split
+# lines and opaque credentials without treating punctuation itself as private.
+_PREVIEW_PRIVATE = re.compile(r"""
+    [\x00-\x08\x0b\x0c\x0e-\x1f\x7f] | %3d
+    | (?:token | session | private | (?<![a-z])key | \b(?:pass|pwd|pin|sig|sid|x-[a-z0-9_-]{1,80}))
+      (?:[_-]?value)? ["']? (?: \s*[:=\r\n] | [ \t]+["']?[a-z0-9+./_-]+["']?[ \t]*$ )
+    | \b(?:pass|pwd|pin|sig|sid)\s+ | \b(?:github_pat|gh[ur])_
+    | (?<![a-z0-9_+-]) [a-z0-9_+-]{15,}\.[a-z0-9_+-]{8,}
+    | (?<![a-z0-9_+-]) (?=[a-z0-9_+-]{28}) (?=[a-z0-9_+-]*[0-9]) [a-z0-9_+-]*[a-z]
+    """, re.I | re.M | re.X)
+_PLACEHOLDERS = {HIDDEN, "(已隐藏)", "[已隐藏]", "〔已脱敏〕", "(已脱敏)", "[已脱敏]",
+                 "[hidden]", "[redacted]", "<redacted>"}
 _NAME = re.compile(r"[\w.-]{1,80}")
 # Only model identifiers may have one organization prefix and spaces. Exclude
 # traversal, common local directories and filename extensions.
@@ -76,7 +95,12 @@ def _parse(x):
 
 
 def _raw_json(value):
-    """Render the monitor's complete JSON payload for the selected record."""
+    """Render a complete payload for a selected record without field filtering.
+
+    This is intentionally separate from ``_safe``. Callers must only use it
+    for the bounded detail fields, after the record has passed the local and
+    instance checks in ``snapshot``.
+    """
     if value in (None, ""):
         return ""
     parsed = value
@@ -110,6 +134,22 @@ def _safe(value, key, *, name=False, model=False):
     if re.search(r"[{}<>/\[\]`$#]|[a-zA-Z0-9_.-]{20,}|[a-zA-Z0-9]{3,}[_-][a-zA-Z0-9_-]{8,}", clean):
         return HIDDEN
     return value[:1000] + (" …" if len(value) > 1000 else "")
+
+
+def _preview(text, key, *, limit=None):
+    """Local selected text only. Check the entire field before any display cut."""
+    if not text.strip():
+        return "", "empty"
+    clean = unicodedata.normalize("NFKC", text)
+    if key and (key in text or key in clean):
+        return HIDDEN, "protected"
+    if sensitive(_PROSE.sub("-", clean), "") or _PREVIEW_PRIVATE.search(clean):
+        return HIDDEN, "protected"
+    if limit is not None and len(text) > limit:
+        return text[:limit], "shortened"
+    if clean.strip().lower() in _PLACEHOLDERS:
+        return text, "placeholder"
+    return text, "text"
 
 
 def summary(row, key):
@@ -180,18 +220,21 @@ def _transcript(req, key, event_limit):
         events.append(dict(kind="result", name=name, read=bool(_READ.search(name)),
                            related=related, error=error is True, bounds={}))
 
-    def turn(role, text):
+    def turn(role, text, protected=False):
         nonlocal shortened
         if not text:
             return
         if len(turns) >= 64:
             shortened = True
             return
-        turns.append(dict(role=role, chars=len(text), text=_safe(text, key)))
+        preview, status = (HIDDEN, "protected") if protected else _preview(text, key, limit=MAX_TURN_CHARS)
+        turns.append(dict(role=role, chars=len(text), text=preview, status=status))
 
     def content(role, body):
         if isinstance(body, str):
             turn(role, body)
+            return
+        texts = []
         for raw in _items(body):
             part = _obj(raw)
             kind = part.get("type")
@@ -199,8 +242,13 @@ def _transcript(req, key, event_limit):
                 history(part, part.get("id"))
             elif kind == "tool_result":
                 result(part.get("tool_use_id"), part.get("is_error"))
-            elif kind in ("text", "input_text", "output_text"):
-                turn(role, _text(part.get("text")))
+            elif kind in ("text", "input_text", "output_text") and part.get("role") in (None, role):
+                texts.append(_text(part.get("text")))
+        # A single message can split a credential name and its value across
+        # text parts. Inspect them together before returning any one preview.
+        protected = len(texts) > 1 and _preview("".join(texts), key)[1] == "protected"
+        for text in texts:
+            turn(role, text, protected)
 
     for field in ("system", "instructions", "prompt"):
         content(field, req.get(field))
@@ -211,7 +259,9 @@ def _transcript(req, key, event_limit):
         return turns, events, shortened, "unreadable"
     for raw in _items(msgs):
         m = _obj(raw)
-        if m.get("type") == "function_call":
+        if m.get("type") == "tool_use":
+            history(m, m.get("id"))
+        elif m.get("type") == "function_call":
             history(m, m.get("call_id"))
         elif m.get("type") == "function_call_output":
             result(m.get("call_id"))
@@ -238,23 +288,41 @@ def _assistant_message(obj):
 
 def _reply(response):
     """A non-stream response can carry the answer only in its JSON envelope."""
-    texts, thinking = [], []
+    texts, thinking, parts = [], [], []
     for choice in _items(response.get("choices"))[:1]:
         msg = _obj(_obj(choice).get("message"))
         if _assistant_message(msg):
             texts.append(_text(msg.get("content")))
+            parts.extend(_items(msg.get("content")))
             thinking.append(_text(msg.get("reasoning_content")))
-    parts = list(_items(response.get("content")))
+    parts.extend(_items(response.get("content")))
     for out in _items(response.get("output")):
         if _obj(out).get("type") == "message" and _assistant_message(out):
             parts.extend(_items(out.get("content")))
     for raw in parts:
         p = _obj(raw)
+        if not _assistant_message(p):
+            continue
         if p.get("type") in ("text", "output_text"):
             texts.append(_text(p.get("text")))
         elif p.get("type") == "thinking":
             thinking.append(_text(p.get("thinking")))
     return "".join(texts), "".join(thinking)
+
+
+def _output(row, state, answer, key):
+    if state in ("queued", "generating"):
+        return "", "pending"
+    if state not in ("completed", "error"):
+        return "", "empty"
+    # A finished stream may have no response envelope. Its own output is
+    # independently bounded by the monitor read and output_truncated flag.
+    text = _text(row.get("output"))
+    if not text.strip():
+        text = answer
+    if row.get("output_truncated") or (not text and row.get("response_truncated")):
+        return "", "truncated"
+    return _preview(text, key)
 
 
 def detail(row, key):
@@ -288,6 +356,7 @@ def detail(row, key):
         offered.append(dict(name=_safe(tool.get("name"), key, name=True),
                             parameters=len(_items(tool.get("params")))))
     answer, reasoning = _reply(response)
+    output, output_status = _output(row, out["state"], answer, key)
     error = row.get("error") or response.get("error")
     reasoning_raw = _text(row.get("reasoning")) or reasoning
     truncated = [k for k in ("input", "output", "response", "reasoning") if row.get(k + "_truncated")]
@@ -312,7 +381,7 @@ def detail(row, key):
         tools_limited="tools" in truncated or len(tools) >= MAX_TOOLS or len(offered) < len(tools),
         calls_limited="tool_calls" in truncated or len(calls) >= MAX_CALLS or call_count < len(calls),
         error=_safe(_obj(error).get("message") or error, key),
-        output=_safe(row.get("output") or answer, key) if complete and "output" not in truncated else "",
+        output=output, output_status=output_status,
         reasoning=_safe(row.get("reasoning") or reasoning, key) if complete and "reasoning" not in truncated else "",
         input_raw=input_raw,
         response_raw=response_raw,

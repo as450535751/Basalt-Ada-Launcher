@@ -163,6 +163,7 @@
   function translateNode(node) {
     const current = node.nodeValue;
     if (!current || !current.trim()) return;
+    if (node.parentElement?.translate === false) return;
     const remembered = sourceText.get(node);
     const wrote = lastWritten.get(node);
     // 没有记录 → 当前值就是原文；

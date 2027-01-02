@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import struct
 import sys
 import tempfile
 import threading
@@ -10,7 +11,7 @@ from unittest.mock import patch
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from launcher import engine, engines, fixers, probe, pyenv, releases, settings as cfg
+from launcher import engine, engine_runtime, engines, fixers, probe, pyenv, releases, settings as cfg
 
 
 def release(tag, **fields):
@@ -113,12 +114,20 @@ class Compatibility(unittest.TestCase):
         self.assertEqual(releases.local_version(self.root, "v0.12.0"), "0.12.0-ada.2")
 
     def test_driver_and_cublas(self):
-        folder = self.root / "bin"
+        folder = self.root.resolve() / "bin"
         folder.mkdir()
-        with patch.dict(os.environ, PATH=""):
-            (folder / fixers.CUDA_DLLS[0]).touch()
+        # 仅写 x64 PE 头；保留 signed_pair 的实际检查，模拟外部验签结果。
+        image = struct.pack("<2s58xI4sH", b"MZ", 64, b"PE\0\0", 0x8664)
+        with patch.dict(os.environ, PATH="", SystemRoot=str(self.root)), \
+                patch.object(engine_runtime, "_verified", {}), patch("subprocess.run") as verify:
+            (folder / fixers.CUDA_DLLS[0]).write_bytes(image)
             self.assertIsNone(fixers.find_cublas_dir(self.root))
-            (folder / fixers.CUDA_DLLS[1]).touch()
+            verify.assert_not_called()
+            (folder / fixers.CUDA_DLLS[1]).write_bytes(image)
+            verify.return_value.returncode = 1
+            self.assertIsNone(fixers.find_cublas_dir(self.root))
+            verify.assert_called_once()
+            verify.return_value.returncode = 0
             self.assertEqual(fixers.find_cublas_dir(self.root), folder)
             with patch.object(fixers, "_persist_user_path") as persist:
                 fixers._fix_cuda(dict(engine_dir=str(self.root)))

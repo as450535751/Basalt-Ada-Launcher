@@ -289,7 +289,8 @@ class Adapter(unittest.TestCase):
         args, folder, timeout = self.process.call_args.args
         self.assertEqual(folder, self.root.resolve())
         self.assertEqual(timeout, gp.TIMEOUT)
-        self.assertEqual(args[args.index("--model") + 1], self.model)
+        # Windows may use an 8.3 temp path; the planner emits the resolved model path.
+        self.assertEqual(args[args.index("--model") + 1], str(Path(self.model).resolve()))
         for k, v in {"--spec": "8", "--max-running": "3", "--kv-resident": "32768",
                      "--ple-io": "direct", "--ram-reserve-mib": "0"}.items():
             self.assertEqual(args[args.index(k)+1], v)

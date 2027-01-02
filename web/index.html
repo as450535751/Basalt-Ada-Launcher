@@ -23,6 +23,8 @@
 <link rel="stylesheet" href="activity.css">
 <link rel="stylesheet" href="run-config.css">
 <link rel="stylesheet" href="service.css">
+<link rel="stylesheet" href="workbenches.css">
+<link rel="stylesheet" href="model-tools.css">
 </head>
 <body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
@@ -30,6 +32,7 @@
   <symbol id="i-overview" viewBox="0 0 24 24"><path d="M4 13h6V4H4v9zm0 7h6v-5H4v5zm10 0h6V11h-6v9zm0-16v5h6V4h-6z"/></symbol>
   <symbol id="i-models" viewBox="0 0 24 24"><path d="M12 3 3 7.5 12 12l9-4.5L12 3zM3 12l9 4.5L21 12M3 16.5 12 21l9-4.5"/></symbol>
   <symbol id="i-run" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></symbol>
+  <symbol id="i-workbench" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M8 14l2.5 2L8 18M12.5 18H16"/></symbol>
   <symbol id="i-chat" viewBox="0 0 24 24"><path d="M20 4H4v12h4v4l5-4h7z"/><path d="M8 9h8M8 12h5"/></symbol>
   <symbol id="i-detect" viewBox="0 0 24 24"><path d="m3 12 3-3 3 3 3-6 3 12 3-6 3 3"/></symbol>
   <symbol id="i-activity" viewBox="0 0 24 24"><path d="M4 7h15m-4-4 4 4-4 4M20 17H5m4-4-4 4 4 4"/></symbol>
@@ -68,6 +71,7 @@
       <button class="nav-item" data-page="engines" title="引擎管理"><svg><use href="#i-engine"/></svg>引擎管理<span class="tag ok" id="eng-new" hidden>有更新</span></button>
       <button class="nav-item" data-page="models" title="模型管理"><svg><use href="#i-models"/></svg>模型管理</button>
       <button class="nav-item" data-page="run" title="运行"><svg><use href="#i-run"/></svg>运行</button>
+      <button class="nav-item" data-page="workbenches" title="Agent 工作台" hidden><svg><use href="#i-workbench"/></svg>Agent 工作台</button>
       <button class="nav-item" data-page="chat" title="对话测试"><svg><use href="#i-chat"/></svg>对话测试</button>
       <button class="nav-item" data-page="activity" title="请求监控"><svg><use href="#i-activity"/></svg>请求监控</button>
       <button class="nav-item" data-page="monitor" title="监测"><svg><use href="#i-detect"/></svg>监测</button>
@@ -151,6 +155,29 @@
           </div>
         </div>
 
+        <div class="card wb-overview" id="ov-workbench" hidden>
+          <div class="wb-ov-main">
+            <div class="wb-ov-info">
+              <div class="wb-ov-head">
+                <span class="wb-ov-title">Agent 工作台</span>
+                <span class="wb-tag wb-tag-default" id="ov-workbench-badge" hidden>默认</span>
+                <span class="wb-tag wb-tag-missing" id="ov-workbench-missing" hidden>程序缺失</span>
+              </div>
+              <div class="wb-ov-name" id="ov-workbench-name">未设置默认工作台</div>
+              <div class="wb-ov-sub" id="ov-workbench-sub" role="status">正在读取已登记工作台…</div>
+            </div>
+            <div class="wb-ov-actions">
+              <button type="button" class="btn small primary" id="ov-workbench-open" disabled>打开默认工作台</button>
+              <div class="wb-ov-other" id="ov-workbench-other-wrap" hidden>
+                <select class="select-inline wb-ov-select" id="ov-workbench-other" aria-label="临时打开其他工作台"></select>
+                <button type="button" class="btn small" id="ov-workbench-other-open" disabled>临时打开</button>
+              </div>
+              <button type="button" class="btn small ghost" id="ov-workbench-retry" hidden>重试</button>
+              <button type="button" class="btn small ghost" id="ov-workbench-manage">管理工作台</button>
+            </div>
+          </div>
+        </div>
+
         <div class="grid3">
           <div class="card stat">
             <div class="stat-head"><span>解码速度</span><span class="hint" id="ov-dec-hint">—</span></div>
@@ -201,17 +228,20 @@
       <section class="page" id="page-engines" hidden>
         <div class="card">
           <div class="card-head"><span>当前引擎</span><span class="hint" id="eng-cur-badge">—</span></div>
-          <div class="row" style="justify-content:space-between;align-items:flex-start;gap:16px">
-            <div class="grow">
+          <div class="row" style="justify-content:space-between;align-items:flex-start;gap:16px;flex-wrap:wrap">
+            <div class="grow" style="flex-basis:260px">
               <div class="hero-name" id="eng-cur-name">未选择引擎</div>
               <div class="hero-meta" id="eng-cur-meta">—</div>
               <div class="hero-path" id="eng-cur-path"></div>
             </div>
             <div class="row-actions">
+              <button class="btn small primary" id="eng-runtime" hidden>准备运行环境</button>
               <button class="btn small" id="eng-open-cur">打开目录</button>
               <button class="btn small ghost" id="eng-rescan">重新检测</button>
             </div>
           </div>
+          <p class="note" id="eng-runtime-hint" hidden>自动复用 cuBLAS 13，按当前引擎的锁文件安装 Python 依赖。</p>
+          <p class="note" id="eng-runtime-status" role="status" hidden></p>
         </div>
 
         <div class="card">
@@ -333,6 +363,82 @@
             <button class="btn" id="run-restart" disabled>应用并重启</button>
             <button class="btn ghost" id="run-stop" disabled>停止</button>
           </div>
+        </div>
+
+        <div class="card model-tools" id="model-tools" hidden>
+          <div class="mt-bar">
+            <button type="button" id="mp-toggle" aria-expanded="false" aria-controls="mp-panel">模型配置方案</button>
+            <button type="button" id="mp-recover" hidden>查看上次成功配置</button>
+            <button type="button" id="mi-toggle" aria-expanded="false" aria-controls="mi-panel">显存调度</button>
+            <span class="mt-summary" id="mi-summary"></span>
+          </div>
+          <section id="mp-panel" hidden aria-labelledby="mp-toggle">
+            <div class="mt-row"><strong id="mp-model" translate="no"></strong><span class="hint" id="mp-match" translate="no"></span>
+              <button class="mini" id="mp-refresh">刷新方案</button></div>
+            <p class="note">保存下次启动的模型参数。未覆盖的项继续继承本机配置，端口、网络和附加参数保持不变。</p>
+            <div class="mt-row">
+              <label class="field"><span>新方案名</span><input id="mp-name" maxlength="48" autocomplete="off" placeholder="例如：长文档阅读"></label>
+              <button class="btn small" id="mp-create" disabled>另存当前参数</button>
+              <button class="btn small" id="mp-import" disabled>导入方案</button>
+              <input id="mp-file" type="file" accept=".json,application/json" hidden>
+            </div>
+            <fieldset id="mp-fields" disabled>
+              <div class="mt-row" id="mp-chooser">
+                <label class="field"><span>选择方案</span><select id="mp-choice" translate="no"></select></label>
+                <label class="field"><span>对比基准</span><select id="mp-against" translate="no"></select></label>
+                <button class="btn small primary" id="mp-apply">用于下次启动</button>
+              </div>
+              <div class="mt-actions" id="mp-edits">
+                <button class="mini" id="mp-rename">用新名称改名</button>
+                <button class="mini" id="mp-overwrite">用当前参数覆盖</button>
+                <button class="mini" id="mp-export">导出方案</button>
+                <button class="mini" id="mp-delete">删除方案</button>
+              </div>
+              <div id="mp-preview" hidden>
+                <div class="mt-row"><strong id="mp-facts"></strong><label class="check"><input id="mp-all" type="checkbox">显示相同参数</label></div>
+                <p id="mp-validation" class="mt-problem" hidden></p>
+                <p id="mp-equal" class="note" hidden>参数值和来源均相同。</p>
+                <table id="mp-table" class="table"><thead><tr><th>参数</th><th id="mp-from" translate="no"></th><th id="mp-to" translate="no"></th></tr></thead><tbody></tbody></table>
+                <details class="mt-history"><summary>此配置的近期性能</summary>
+                  <p class="note">按相同有效参数和引擎目录匹配，最多显示最近 5 次采样。未采集到的指标显示为 —。</p>
+                  <div id="mp-history"></div>
+                </details>
+              </div>
+            </fieldset>
+            <p id="mp-status" class="mt-status" role="status"></p>
+            <button class="mini" id="mp-reveal" hidden>在文件夹中显示</button>
+          </section>
+          <section id="mi-panel" hidden aria-labelledby="mi-toggle">
+            <div class="mt-row"><strong id="mi-model" translate="no"></strong><span id="mi-state" class="hint"></span></div>
+            <div class="mt-actions">
+              <button class="btn small" id="mi-unload" disabled>释放显存</button>
+              <button class="btn small" id="mi-load" disabled>提前加载</button>
+              <button class="btn small" id="mi-sleep" hidden>立即休眠</button>
+              <button class="mini" id="mi-defer" disabled>推迟 15 分钟</button>
+              <button class="mini" id="mi-skip" disabled>取消本轮</button>
+            </div>
+            <p class="note">仅对本启动器管理的模型生效。卸载保留 API，新请求将重新加载模型。暂停、请求繁忙或状态不明时不会自动释放。</p>
+            <fieldset id="mi-fields">
+              <div class="mt-row">
+                <label class="field"><span>资源模式</span><select id="mi-mode">
+                  <option value="performance">性能优先</option><option value="balanced">均衡模式</option>
+                  <option value="power">节能模式</option><option value="game">游戏模式</option>
+                  <option value="server">后台服务模式</option><option value="custom">自定义时间</option>
+                </select></label>
+                <label class="field" id="mi-checkpoint"><span>空闲休眠（分钟）</span><input id="mi-sleep-time" type="number" min="0" max="1440" required></label>
+                <label class="field"><span>空闲卸载（分钟）</span><input id="mi-unload-time" type="number" min="0" max="1440" required></label>
+              </div>
+              <p class="note" id="mi-hint"></p>
+              <p class="note" id="mi-windows">此版本在 Windows 上不支持保留内存的休眠，仅使用卸载时间。0 表示关闭。</p>
+              <div class="mt-actions">
+                <label class="check"><input type="checkbox" id="mi-auto">到时自动执行，允许按需恢复</label>
+                <label class="check"><input type="checkbox" id="mi-notify">提前 30 秒提醒</label>
+              </div>
+              <div class="mt-actions"><button class="btn small primary" id="mi-save">保存调度设置</button>
+                <button class="mini" id="mi-reset">放弃修改</button></div>
+            </fieldset>
+            <p class="mt-status" id="mi-status" role="status"></p>
+          </section>
         </div>
 
         <div class="card plan-card"></div>
@@ -553,6 +659,73 @@
               <pre class="log" id="run-log" tabindex="0" aria-label="当前服务日志">（启动后这里显示引擎输出）</pre>
             </div>
           </div>
+        </div>
+      </section>
+
+      <!-- ================= Agent 工作台 ================= -->
+      <section class="page" id="page-workbenches" hidden>
+        <div class="card wb-list-card">
+          <div class="card-head">
+            <div class="wb-head-title">
+              <span>Agent 工作台</span>
+              <span class="hint" id="wb-count">—</span>
+            </div>
+            <div class="head-actions">
+              <button type="button" class="btn small" id="wb-scan">重新检测</button>
+              <button type="button" class="btn small primary" id="wb-pick">添加程序…</button>
+            </div>
+          </div>
+          <p class="note">选择并打开本机已安装的桌面工作台（如 OpenCode Desktop 或常用 IDE）。检测和添加均不会自动启动程序。</p>
+          <div class="wb-banner wb-banner-err" id="wb-error" role="alert" hidden>
+            <span id="wb-error-text"></span>
+            <button type="button" class="mini" id="wb-error-retry">重试</button>
+          </div>
+          <div class="wb-banner wb-banner-info" id="wb-status" role="status" hidden></div>
+          <div class="wb-list" id="wb-list" aria-label="工作台列表"></div>
+          <div class="empty" id="wb-empty" hidden>
+            <div class="empty-title">还没有已登记的桌面工作台</div>
+            <div class="empty-sub">点击右上角「重新检测」扫描本机常见桌面工作台，或点击「添加程序…」手动选择桌面 .exe 程序。</div>
+          </div>
+        </div>
+
+        <div class="card wb-pref-card">
+          <div class="card-head">
+            <span>默认与自动打开</span>
+            <span class="hint" id="wb-default-summary">未设置默认项</span>
+          </div>
+          <div class="form">
+            <label class="check wb-auto-label">
+              <input type="checkbox" id="wb-auto" aria-describedby="wb-auto-status wb-auto-note wb-tray-note" disabled>
+              <span>本机启动或重启引擎就绪后自动打开默认工作台</span>
+            </label>
+            <div class="wb-auto-status" id="wb-auto-status" role="status" hidden></div>
+            <span class="field-note" id="wb-auto-note">需先设置可用的默认工作台。仅对开启后从本机界面成功启动的新受管引擎实例生效，在线就绪后每实例至多触发一次；不追溯已运行实例，也不因刷新或切换页面触发。更换或移除默认项时自动打开会回到关闭。</span>
+            <span class="field-note" id="wb-tray-note">提示：内置窗口用户退出启动器会停止受管引擎；最小化到系统托盘可保持引擎后台运行，方便在工作台中继续使用。</span>
+          </div>
+        </div>
+
+        <div class="card wb-conn-card">
+          <div class="card-head">
+            <span>当前引擎服务</span>
+            <div class="pill wb-svc-pill" id="wb-svc-pill">
+              <span class="dot dot-idle" id="wb-svc-dot"></span>
+              <span id="wb-svc-state">未运行</span>
+            </div>
+          </div>
+          <p class="note" id="wb-conn-note">手动打开工作台与引擎运行状态无关，引擎离线时仍可直接打开。下方仅在服务在线且实例已确认时显示实际地址和模型，不用下次启动配置代替。</p>
+          <div class="wb-kv-list">
+            <div class="wb-kv">
+              <span class="wb-kv-label">实际 API 地址</span>
+              <code class="wb-kv-val" id="wb-api-url">—</code>
+              <button type="button" class="mini wb-kv-copy" id="wb-copy-api" aria-label="复制 API 地址" disabled>复制</button>
+            </div>
+            <div class="wb-kv">
+              <span class="wb-kv-label">本次请求模型</span>
+              <code class="wb-kv-val" id="wb-request-model">—</code>
+              <button type="button" class="mini wb-kv-copy" id="wb-copy-model" aria-label="复制本次请求模型" disabled>复制</button>
+            </div>
+          </div>
+          <div class="field-note wb-conn-disclaimer">「打开」仅表示向 Windows 发起启动该桌面程序，不会自动写入客户端配置或接入当前模型。</div>
         </div>
       </section>
 
@@ -1004,7 +1177,9 @@
 <script src="metrics.js"></script>
 <script src="run-config.js"></script>
 <script src="planning.js"></script>
-<script src="app.js?v=0.3.11.6"></script>
+<script src="workbenches.js"></script>
+<script src="model-tools.js"></script>
+<script src="app.js?v=0.3.11.6-runtime-1"></script>
 
   </body>
 </html>

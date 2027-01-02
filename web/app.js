@@ -23,7 +23,7 @@
     get chat() { return chats.current; },
   };
 
-  const PAGE_TITLES = { overview: "概览", engines: "引擎管理", models: "模型管理", run: "运行", chat: "对话测试", activity: "请求监控", monitor: "监测", settings: "设置" };
+  const PAGE_TITLES = { overview: "概览", engines: "引擎管理", models: "模型管理", run: "运行", workbenches: "Agent 工作台", chat: "对话测试", activity: "请求监控", monitor: "监测", settings: "设置" };
 
   /* ---------------- 基础 ---------------- */
   /** 绑定事件；元素不存在时安静跳过，避免一个缺失把后面所有绑定拖死。 */
@@ -119,6 +119,9 @@
     // 只有停止接口明确确认进程已退出，才可以继续切换引擎。
     if (url === "api/engine/stop" && (resp.status !== 200 || data?.ok !== true)) {
       return { ok: false, error: data?.error || "未确认引擎已停止，请刷新后再确认" };
+    }
+    if (!resp.ok && (url === "api/workbenches" || url.startsWith("api/workbenches/"))) {
+      return { ok: false, status: resp.status, error: data?.error || "请求失败，请检查启动器连接" };
     }
     return data;
   }
@@ -269,8 +272,11 @@
   /* ---------------- 导航 ---------------- */
   const activity = window.createRequestMonitor(api);
   const metricsView = window.createMetricsView($, t, fmtNum);
+  const workbenches = window.createWorkbenchesView
+    ? window.createWorkbenchesView({ api, toast, copyText, go, t, stateText: STATE_TEXT, modelState })
+    : { isEnabled: () => false, sync() {}, observeEngine() {}, observeUnavailable() {}, onPage() {} };
   function go(page) {
-    if (!PAGE_TITLES[page]) page = "overview";
+    if (!PAGE_TITLES[page] || (page === "workbenches" && !workbenches.isEnabled())) page = "overview";
     if (store.page === "run" && page !== "run" && run.dirty) saveRunNow();
     store.page = page;
     planningPanel?.sync();
@@ -283,8 +289,10 @@
     activity.show(page === "activity", store.engine);
     if (page === "settings") { fillSettings(); loadDetect(); }
     if (page === "run" && !run.dirty && !run.switching) fillRun();
+    modelTools?.sync();
     if (page === "chat") renderChatPage();
     if (page === "overview") renderOverview();
+    workbenches.onPage(page);
   }
   $$(".nav-item").forEach((btn) => btn.addEventListener("click", () => { go(btn.dataset.page); location.hash = btn.dataset.page; }));
 
@@ -300,6 +308,7 @@
     store.engine = e;
     const unverifiedTarget = serviceView.observe(e, prev);
     activity.observe(e);
+    workbenches.observeEngine(e);
     const switched = prev.instance !== e.instance;
     if (switched || prev.log_source !== e.log_source || prev.panel?.url !== e.panel?.url) {
       resetLogs();
@@ -336,6 +345,8 @@
     if (!data?.ok || !data.engine || !data.settings) {
       syncService({ phase: "error", port: store.engine?.port || store.settings.port,
         instance_verified: false, error: "启动器连接中断" });
+      workbenches.observeUnavailable(Boolean(data?.auth));
+      modelTools?.observe(null);
       store.modelMeta = {};
       renderHeader();
       renderOverview();
@@ -351,7 +362,9 @@
         String(store.settings[k]) !== String(data.settings[k]));
     store.settings = data.settings || store.settings;
     store.web = data.web || {};
+    modelTools?.observe(store.web.remote === false ? store.web.model_idle : null);
     syncService(data.engine);
+    workbenches.sync(store.web, data.engine);
     store.machine = data.machine || null;
     store.engineVersion = data.engine_version || "";
     store.engineVariant = data.engine_variant || "unknown";
@@ -880,6 +893,7 @@
       : "改动仅用于下次启动。点击「应用并重启」将中断当前请求，按下方选定的模型和参数重新启动。";
     RunConfig.sync(locked);
     const gpuError = gpuEditor.sync(locked);
+    modelTools?.sync();
     if (!run.dirty && store.settings.gpu_error && !gpuError) {
       $("#run-gpu-status").textContent = store.settings.gpu_error;
       $("#run-gpu-status").hidden = false;
@@ -1054,6 +1068,10 @@
       const res = await api("/api/engine/" + action, body);
       toast(res.message || res.error, !res.ok);
       if (!res.ok && action !== "stop") RunConfig.checkError(res.error || res.message);
+      if (!res.ok && res.prepare_runtime && !store.web?.remote) {
+        go("engines");
+        runtimeMessage(res.error);
+      }
       if (res.ok) {
         syncService({ phase: "checking", port: store.settings.port });
         renderRunAddresses();
@@ -1302,7 +1320,7 @@
 
   /* ---------------- 检测 ---------------- */
   /* ---------------- 占用预估（运行页顶部） ---------------- */
-  let planTimer = null, planningPanel;
+  let planTimer = null, planningPanel, modelTools;
   function loadRunPlan() { return planningPanel?.quick(); }
 
   function runBadge(text, error = false) {
@@ -2107,13 +2125,18 @@
     const status = $("#fix-status");
     if (status) status.textContent = "准备中";
     if (fixTimer) clearInterval(fixTimer);
-    fixTimer = setInterval(pollFix, 1200);
-    await pollFix();
+    fixTimer = setInterval(() => pollFix(res.job), 1200);
+    await pollFix(res.job);
   }
 
-  async function pollFix() {
+  async function pollFix(job) {
     const st = await api("/api/fix/status");
     if (!st || !st.ok) return;
+    if (job && st.job !== job) {
+      clearInterval(fixTimer); fixTimer = null;
+      toast("修复状态已变化，请重新检测", true);
+      return;
+    }
     const log = $("#fix-log");
     if (log) log.textContent = (st.log || []).join("\n");
     const pctNum = Math.max(0, Math.min(100, Number(st.progress) || 0));
@@ -2330,13 +2353,73 @@
   /* ---------------- 事件绑定 ---------------- */
   /* ---------------- 引擎管理 ---------------- */
   let engPollTimer = null;
+  let engLoading = 0, engPolling = false, runtimeRefresh = null;
+  let runtimePending = false;
+  const runtimeLabels = {preparing: "正在准备运行环境", ready: "运行环境已就绪",
+    incomplete: "运行环境未就绪", unchecked: "运行环境待检查"};
+
+  function runtimeMessage(message, failed = true) {
+    const box = $("#eng-runtime-status");
+    box.hidden = !message;
+    box.textContent = message ? t(message) : "";
+    box.style.color = failed ? "var(--fail)" : "";
+  }
+
+  async function prepareRuntime() {
+    const active = store.engines?.engines?.find(row => row.active);
+    if (!active?.runtime || !store.engines.runtime_local || runtimePending) return;
+    const button = $("#eng-runtime");
+    runtimePending = true;
+    button.disabled = true;
+    let message = "", failed = true;
+    try {
+      runtimeMessage("正在准备运行环境", false);
+      const started = await api("/api/fix/run", {target: "runtime", engine_dir: active.path});
+      if (!started.ok || !started.job) { runtimeMessage(started.error || "启动修复失败"); return; }
+      for (;;) {
+        const result = await api("/api/fix/status");
+        if (!result.ok || result.target !== "runtime" || result.job !== started.job) {
+          message = "修复状态已变化，请重新检测";
+          break;
+        }
+        if (!result.running) {
+          failed = result.phase !== "done";
+          message = failed ? result.error || "修复失败" : "运行环境已就绪";
+          break;
+        }
+        runtimeMessage(`${result.progress}% · ${t(result.status)}`, false);
+        await new Promise(resolve => setTimeout(resolve, 750));
+      }
+      await poll();
+      await loadEngines();
+      if (store.engines?.engines?.some(row => row.active && row.path === active.path)) runtimeMessage(message, failed);
+    } catch {
+      runtimeMessage("请求失败，请检查启动器连接");
+    } finally {
+      runtimePending = false;
+      button.disabled = store.engines?.engines?.some(row => row.active && row.runtime === "preparing");
+      if (button.disabled) scheduleRuntimeRefresh();
+    }
+  }
+
+  function scheduleRuntimeRefresh() {
+    clearTimeout(runtimeRefresh);
+    runtimeRefresh = setTimeout(() => { if (store.page === "engines") loadEngines(); }, 1200);
+  }
 
   async function loadEngines() {
-    const data = await api("/api/engines");
-    if (!data.ok) return;
+    const id = ++engLoading;
+    const data = await api("/api/engines").catch(() => null);
+    if (id !== engLoading) return;
+    if (!data?.ok) { runtimeMessage("请求失败，请检查启动器连接"); return; }
     store.engines = data;
     renderEngines();
     renderEngDownload();
+    clearTimeout(runtimeRefresh);
+    if (data.download?.running && !engPollTimer) engPollTimer = setInterval(pollEngDownload, 900);
+    if (!runtimePending && !data.download?.running && data.engines?.some(row => row.runtime === "preparing")) {
+      scheduleRuntimeRefresh();
+    }
   }
 
   function renderEngines() {
@@ -2351,6 +2434,14 @@
       ? `v${active.version} · ${active.size_mb} MB`
       : "到下面的列表里选一个，或下载一个新版本";
     $("#eng-cur-path").textContent = active.path || "";
+    const current = list.find(row => row.active);
+    const runtime = $("#eng-runtime");
+    runtime.hidden = !current?.runtime || !d.runtime_local;
+    runtime.disabled = runtimePending || current?.runtime === "preparing";
+    $("#eng-runtime-hint").hidden = runtime.hidden;
+    if (!runtimePending) {
+      runtimeMessage(current?.runtime_error || runtimeLabels[current?.runtime] || "", current?.runtime === "incomplete");
+    }
     const phase = (store.engine || {}).phase || "idle";
     $("#eng-cur-badge").textContent = store.engine?.owned ? STATE_TEXT[phase] || "" : "";
 
@@ -2367,17 +2458,19 @@
         row.active ? '<span class="tag ok">当前</span>' : "",
         row.newest ? '<span class="tag">本地最高</span>' : "",
         row.valid ? "" : `<span class="tag bad">无效</span>`,
+        runtimeLabels[row.runtime] ? `<span class="tag ${row.runtime === "ready" ? "ok" : row.runtime === "incomplete" ? "bad" : ""}">${escapeHtml(t(runtimeLabels[row.runtime]))}</span>` : "",
       ].join(" ");
-      const canDelete = row.in_repo && !row.active;
+      const busy = current?.runtime === "preparing" || row.runtime === "preparing";
       tr.innerHTML = `
         <td><div class="name">v${escapeHtml(row.version || "?")}</div>${row.valid ? "" : `<div class="path" style="color:var(--fail)">${escapeHtml(row.error || "")}</div>`}</td>
-        <td><div class="path" title="${escapeHtml(row.path)}">${escapeHtml(row.path)}</div></td>
+        <td><div class="path" title="${escapeHtml(row.path)}">${escapeHtml(row.path)}</div>
+          ${row.runtime_error ? `<div class="note" ${row.runtime === "incomplete" ? 'style="color:var(--fail)"' : ''}>${escapeHtml(t(row.runtime_error))}</div>` : ""}</td>
         <td>${row.size_mb ? row.size_mb + " MB" : "—"}</td>
         <td>${tags}</td>
         <td class="right"><div class="row-actions">
-          ${row.active ? "" : `<button class="mini" data-act="activate" data-path="${escapeHtml(row.path)}">设为当前</button>`}
+          ${row.active ? "" : `<button class="mini" data-act="activate" ${busy ? "disabled" : ""} data-path="${escapeHtml(row.path)}">设为当前</button>`}
           <button class="mini" data-act="reveal" data-path="${escapeHtml(row.path)}">打开目录</button>
-          <button class="mini" data-act="remove" data-path="${escapeHtml(row.path)}">移除</button>
+          <button class="mini" data-act="remove" ${row.runtime === "preparing" ? "disabled" : ""} data-path="${escapeHtml(row.path)}">移除</button>
         </div></td>`;
       body.appendChild(tr);
     });
@@ -2435,11 +2528,13 @@
     const wrap = $("#eng-dl-wrap");
     const bar = $("#eng-dl-bar");
     const text = $("#eng-dl-text");
-    const show = dl.running || ["done", "error", "cancelled"].includes(dl.phase);
+    const show = dl.running || ["done", "error", "cancelled", "incomplete"].includes(dl.phase);
+    $("#eng-download").disabled = Boolean(dl.running);
+    text.style.color = ["error", "incomplete"].includes(dl.phase) ? "var(--fail)" : "";
     wrap.hidden = !show;
     text.hidden = !show;
     const cancel = $("#eng-cancel");
-    if (cancel) { cancel.hidden = !dl.running; cancel.disabled = dl.phase === "cancelling"; }
+    if (cancel) { cancel.hidden = !dl.running || ["install", "runtime"].includes(dl.phase); cancel.disabled = dl.phase === "cancelling"; }
     if (!show) return;
     const pct = dl.total ? Math.min(100, Math.round((dl.done / dl.total) * 100)) : 0;
     bar.style.width = `${dl.running ? pct : 100}%`;
@@ -2451,8 +2546,10 @@
       text.textContent = `下载中 ${pct}% · ${mb(dl.done)} / ${mb(dl.total)} MB · ${mb(dl.speed)} MB/s`;
     } else if (dl.phase === "install") {
       text.textContent = "下载完成，正在解压安装…";
-    } else if (dl.phase === "done") {
-      text.textContent = dl.message || "已安装";
+    } else if (dl.phase === "incomplete") {
+      text.textContent = `${t("已安装")} v${dl.version} · ${t("运行环境未就绪")} · ${t(dl.error || "修复失败")}`;
+    } else if (["runtime", "done"].includes(dl.phase)) {
+      text.textContent = t(dl.message || "已安装");
     } else if (dl.phase === "cancelled") {
       text.textContent = "已取消，可重新下载";
     } else if (dl.phase === "error") {
@@ -2461,7 +2558,11 @@
   }
 
   async function pollEngDownload() {
-    const res = await api("/api/engines/download/status");
+    if (engPolling) return;
+    engPolling = true;
+    const res = await api("/api/engines/download/status").catch(() => null);
+    engPolling = false;
+    if (!res?.ok || !res.download) return;
     if (res.ok) {
       store.engines = store.engines || {};
       store.engines.download = res.download;
@@ -2470,7 +2571,7 @@
         clearInterval(engPollTimer); engPollTimer = null;
         if (res.download.phase === "done") { toast(res.download.message || "已安装"); await loadEngines(); }
         else if (res.download.phase === "cancelled") { toast("已取消"); await loadEngines(); }
-        else if (res.download.phase === "error") { toast(res.download.error || "下载失败", true); await loadEngines(); }
+        else if (["error", "incomplete"].includes(res.download.phase)) { toast(res.download.error || "下载失败", true); await loadEngines(); }
       }
     }
   }
@@ -2495,7 +2596,15 @@
         res = await activate();
       }
       toast(res.message || res.error, !res.ok);
-      if (res.ok) { await poll(); await loadEngines(); }
+      if (res.ok) {
+        runtimeMessage("");
+        await poll(); await loadEngines();
+        const selected = store.engines?.engines?.find(row => row.active);
+        if (selected?.path === path && ["unchecked", "incomplete"].includes(selected.runtime)
+            && store.engines.runtime_local && confirm(t("为新选中的引擎检查运行库并准备 Python 依赖？"))) {
+          await prepareRuntime();
+        }
+      }
     } catch {
       toast("请求失败，请检查启动器连接", true);
       await poll();
@@ -2552,6 +2661,7 @@
   }
 
   function bindEngines() {
+    on("#eng-runtime", "click", prepareRuntime);
     // 委托到 document：即使绑定时机早于元素解析也不会失效
     document.addEventListener("click", (ev) => {
       const t = ev.target;
@@ -2634,7 +2744,7 @@
 
   function bind() {
     // 概览
-    on("#ov-start", "click", async () => { await startEngine(); go("run"); });
+    on("#ov-start", "click", async () => { await startEngine(); if (store.page === "overview") go("run"); });
     on("#ov-stop", "click", stopEngine);
     on("#ov-restart", "click", restartEngine);
     // 热门模型（来源在设置里选）
@@ -2858,16 +2968,15 @@
         on(sel, "input", schedulePlan);
         on(sel, "change", schedulePlan);
       });
-    planningPanel = window.AdaPlanning.mountRun({
-      store, run, api, updateRunLock, gpuEditor,
-      reload: async () => {
-        const res = await api("/api/settings");
-        if (!res?.ok) throw new Error("重新读取设置失败");
-        ++pollId;
-        store.settings = res.settings;
-        fillRun();
-      },
-    });
+    const reload = async () => {
+      const res = await api("/api/settings");
+      if (!res?.ok) throw new Error("重新读取设置失败");
+      ++pollId;
+      store.settings = res.settings;
+      fillRun();
+    };
+    planningPanel = window.AdaPlanning.mountRun({ store, run, api, updateRunLock, gpuEditor, reload });
+    modelTools = window.createModelTools?.({ store, run, api, updateRunLock, reload, poll, toast, t });
     on("#run-lan", "change", schedulePlan);
     on("#top-engine", "click", () => go("engines"));
     on("#run-model", "change", () => persistCurrentModel($("#run-model").value));

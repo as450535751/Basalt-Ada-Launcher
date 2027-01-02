@@ -8,6 +8,7 @@ import platform
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.error
@@ -15,7 +16,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-from . import releases
+from . import engine_runtime, releases
 from . import settings as cfg
 from .releases import version_key as version_tuple
 
@@ -129,21 +130,25 @@ def _refresh_tags(repo: str) -> None:
     _CACHE.clear()
 
 
+def _engine_exe() -> str:
+    return "basalt.exe" if os.name == "nt" else "basalt"
+
+
 def probe(path: str | Path, use_cache: bool = True) -> dict:
     p = Path(path)
-    if not (p / "bin" / "basalt.exe").is_file():
+    binary = Path("bin") / _engine_exe()
+    if not (p / binary).is_file():
         # 允许传仓库根：自动解析到里面版本号最大的引擎
         try:
-            children = [c for c in p.glob("basalt*")
-                        if (c / "bin" / "basalt.exe").is_file()]
+            children = [c for c in p.glob("basalt*") if (c / binary).is_file()]
             if children:
                 children.sort(key=lambda c: version_tuple(c.name), reverse=True)
                 p = children[0]
         except OSError:
             pass
-    exe = p / "bin" / ("basalt.exe" if os.name == "nt" else "basalt")
+    exe = p / binary
     try:
-        stamp = f"{p.resolve()}:{p.stat().st_mtime_ns}:{exe.stat().st_mtime_ns}"
+        stamp = f"{p.resolve() / binary}:{p.stat().st_mtime_ns}:{exe.stat().st_mtime_ns}"
     except OSError:
         stamp = ""
     if use_cache and stamp and stamp in _CACHE:
@@ -154,8 +159,8 @@ def probe(path: str | Path, use_cache: bool = True) -> dict:
     if not p.is_dir():
         info["error"] = "目录不存在"
         return info
-    if not exe.exists():
-        info["error"] = "缺少 bin\\basalt.exe"
+    if not exe.is_file():
+        info["error"] = f"缺少 {binary}"
         return info
     info["size_mb"] = round(_dir_size(p) / 2 ** 20)
     reported = _run_version(exe)
@@ -188,16 +193,17 @@ def _save_registry(data: dict) -> None:
 
 
 def register(path: str | Path, source: str = "download") -> None:
-    data = _load_registry()
-    target = str(Path(path))
-    for item in data["items"]:
-        if item.get("path") == target:
-            item["source"] = item.get("source") or source
-            _save_registry(data)
-            return
-    data["items"].append({"path": target, "source": source,
-                          "added_at": time.strftime("%Y-%m-%d %H:%M")})
-    _save_registry(data)
+    with cfg.LOCK:
+        data = _load_registry()
+        target = str(Path(path))
+        for item in data["items"]:
+            if item.get("path") == target:
+                item["source"] = item.get("source") or source
+                _save_registry(data)
+                return
+        data["items"].append({"path": target, "source": source,
+                              "added_at": time.strftime("%Y-%m-%d %H:%M")})
+        _save_registry(data)
 
 
 def unregister(path: str | Path) -> None:
@@ -237,11 +243,12 @@ def scan(settings: dict) -> list[dict]:
     except OSError:
         pass
     # 隐藏列表里已经不存在的目录顺手清掉
-    registry = _load_registry()
-    alive = [h for h in registry["hidden"] if Path(h).exists()]
-    if alive != registry["hidden"]:
-        registry["hidden"] = alive
-        _save_registry(registry)
+    with cfg.LOCK:
+        registry = _load_registry()
+        alive = [h for h in registry["hidden"] if Path(h).exists()]
+        if alive != registry["hidden"]:
+            registry["hidden"] = alive
+            _save_registry(registry)
     # 列表来源：引擎仓库 + 当前引擎所在目录。
     # 换了引擎目录后，旧目录里的引擎就不该再出现；没设引擎目录时才回退到启动器同级。
     active_dir = str((settings or {}).get("engine_dir") or "").strip()
@@ -278,7 +285,7 @@ def scan(settings: dict) -> list[dict]:
         try:
             folder = cfg.resolve_engine_dir(settings).resolve()
             active = str(folder)
-            if (folder / "bin" / "basalt.exe").is_file():
+            if (folder / "bin" / _engine_exe()).is_file():
                 found.setdefault(active, folder)
         except OSError:
             pass
@@ -291,7 +298,9 @@ def scan(settings: dict) -> list[dict]:
         except (OSError, ValueError):
             in_repo = False
         info["in_repo"] = in_repo
-        info["active"] = str(Path(info["path"]).resolve()) == active
+        info["path"] = str(Path(info["path"]).resolve())
+        info["active"] = bool(active) and Path(info["path"]) == Path(active)
+        info["runtime"], info["runtime_error"] = engine_runtime.details(folder)
         info["newest"] = False
         out.append(info)
     out.sort(key=lambda x: version_tuple(x.get("version")), reverse=True)
@@ -320,6 +329,8 @@ def remove(settings: dict, path: str, delete_files: bool) -> tuple[bool, str]:
     p = Path(path)
     root = repo_root(settings)
     target = p.resolve()
+    if installing() or engine_runtime.busy(target):
+        return False, "正在准备此引擎的运行环境，请稍后再移除"
     allowed = False
     for base in (root, cfg.APP_DIR.parent):
         try:
@@ -514,6 +525,8 @@ def cancel_download() -> tuple[bool, str]:
     with _LOCK:
         if not STATE["running"]:
             return False, "没有正在进行的下载"
+        if STATE["phase"] in ("install", "runtime"):
+            return False, "下载已结束，正在安装和检查运行环境"
         STATE["cancel"] = True
         STATE["phase"] = "cancelling"
         resp = _ACTIVE.get("resp")
@@ -530,14 +543,25 @@ def download_status() -> dict:
         return dict(STATE)
 
 
-def start_download(settings: dict, version: str = "") -> tuple[bool, str]:
+def installing() -> bool:
+    with _LOCK:
+        return STATE["running"] and STATE["phase"] == "install"
+
+
+def runtime_repaired(folder: Path) -> None:
+    with _LOCK:
+        if STATE["phase"] == "incomplete" and Path(STATE["path"]).resolve() == folder.resolve():
+            STATE.update(phase="done", error="", message=f"已安装 v{STATE['version']}，运行环境已就绪")
+
+
+def start_download(settings: dict, version: str = "", *, prepare_runtime: bool = True) -> tuple[bool, str]:
     with _LOCK:
         if STATE["running"]:
             return False, "已有下载任务在进行"
         STATE.update({"running": True, "phase": "resolve", "version": version,
                       "done": 0, "total": 0, "speed": 0.0, "error": "", "message": "",
                       "path": "", "cancel": False})
-    threading.Thread(target=_download_worker, args=(dict(settings), version), daemon=True).start()
+    threading.Thread(target=_download_worker, args=(dict(settings), version, prepare_runtime), daemon=True).start()
     return True, "已开始下载"
 
 
@@ -546,7 +570,7 @@ def _set_state(**kwargs) -> None:
         STATE.update(kwargs)
 
 
-def _download_worker(settings: dict, version: str) -> None:
+def _download_worker(settings: dict, version: str, prepare_runtime: bool = True) -> None:
     try:
         cache = check_update(settings)
         if STATE.get("cancel"):
@@ -597,26 +621,40 @@ def _download_worker(settings: dict, version: str) -> None:
                 _ACTIVE["resp"] = None
         if STATE.get("cancel"):
             raise RuntimeError("已取消")
-        final = DOWNLOAD_DIR / name
-        target.replace(final)
-        target = final
         if digest.hexdigest() != expected:
             target.unlink(missing_ok=True)
             _set_state(running=False, phase="error", error="下载校验失败（哈希不一致），已删除")
             return
 
-        _set_state(phase="install", message="解压中")
-        installed = _install_zip(target, version, settings)
-        target.unlink(missing_ok=True)
+        with _LOCK:
+            if STATE["cancel"]:
+                raise RuntimeError("已取消")
+            STATE.update(phase="install", message="解压中")
+        try:
+            installed = _install_zip(target, version, settings)
+        finally:
+            target.unlink(missing_ok=True)
         if not installed:
             _set_state(running=False, phase="error", error="解压后校验失败")
             return
         register(installed["path"], "download")
         _ACTIVE["resp"] = None
+        folder = Path(installed["path"])
+        prepared = False
+        if prepare_runtime and engine_runtime.supported(folder):
+            try:
+                engine_runtime.prepare(folder, settings, lambda _, text: _set_state(
+                    phase="runtime", path=str(folder), message=text))
+                prepared = True
+            except engine_runtime.NotReady as exc:
+                # Retain the verified download and the working selection for an offline retry.
+                _set_state(running=False, phase="incomplete", path=str(folder), error=str(exc),
+                           message=f"已安装 v{installed['version']}，运行环境尚未就绪：{exc}")
+                return
         adopted = adopt_if_empty(settings, installed["path"])
+        suffix = "，运行环境已就绪" if prepared else ""
         _set_state(running=False, phase="done", path=installed["path"],
-                   message=(f"已安装 v{installed['version']}，并设为当前引擎" if adopted
-                            else f"已安装 v{installed['version']}"))
+                   message=f"已安装 v{installed['version']}" + suffix + ("，并设为当前引擎" if adopted else ""))
     except Exception as exc:      # noqa: BLE001
         _ACTIVE["resp"] = None
         for leftover in DOWNLOAD_DIR.glob("*.part"):
@@ -631,13 +669,16 @@ def adopt_if_empty(settings: dict, installed_path: str | Path) -> bool:
     """首次安装时固定到具体版本。已有引擎留给用户自行切换。"""
     try:
         installed = Path(installed_path).expanduser().resolve()
-        fresh = cfg.load()
-        current = cfg.resolve_engine_dir(fresh)
-        if (current / "bin" / "basalt.exe").is_file() and current.resolve() != installed:
-            return False
-        fresh["engine_dir"] = str(installed)
-        cfg.save(fresh)
-        return True
+        with cfg.LOCK:
+            fresh = cfg.read_stored() if cfg.SETTINGS_FILE.exists() else {}
+            current = cfg.resolve_engine_dir(fresh)
+            if (current / "bin" / "basalt.exe").is_file() and current.resolve() != installed:
+                return False
+            if (fresh.get("engine_dir") and current.resolve() != installed
+                    and current.resolve() != (cfg.APP_DIR / "engines").resolve()):
+                return False
+            cfg.save_engine_dir(fresh, str(installed))
+            return True
     except Exception:      # noqa: BLE001
         return False
 
@@ -646,11 +687,8 @@ def _install_zip(zip_path: Path, version: str, settings: dict) -> dict | None:
     root = repo_root(settings)
     root.mkdir(parents=True, exist_ok=True)
     version = releases.version(version) or "unknown"
-    staging = DOWNLOAD_DIR / f"staging-{version}-{time.time_ns()}"
-    if staging.exists():
-        shutil.rmtree(staging, ignore_errors=True)
-    staging.mkdir(parents=True, exist_ok=True)
-    target = None
+    # Stage on the destination volume, outside the basalt* discovery pattern.
+    staging = Path(tempfile.mkdtemp(dir=root, prefix=".install-"))
     try:
         with zipfile.ZipFile(zip_path) as zf:
             stage_root = staging.resolve()
@@ -669,25 +707,27 @@ def _install_zip(zip_path: Path, version: str, settings: dict) -> dict | None:
         inner = probe(base, use_cache=False)
         if inner.get("valid"):
             actual = inner["version"]
-            if version != "unknown" and version.split("-")[0] != actual.split("-")[0]:
+            if version != "unknown" and (version.split("-")[0] != actual.split("-")[0] or
+                                         ("-ada." in actual and "-ada." in version and version != actual)):
                 return None
             if not version.startswith(actual + "-ada."):
                 version = actual
-        target = root / f"basalt-v{version}-windows-{arch()}"
-        suffix = 2
-        while target.exists():
-            target = root / f"basalt-v{version}-windows-{arch()}-{suffix}"
-            suffix += 1
-        # 旧配置可能指向仓库根。写入新版前固定当前引擎，避免下载就切换（尤其是跨源）。
-        current = cfg.resolve_engine_dir(settings)
-        if current.parent.resolve() == root.resolve() and (current / "bin" / "basalt.exe").is_file():
-            fresh = cfg.load()
-            if Path(fresh.get("engine_dir") or "").resolve() == root.resolve():
-                cfg.save(dict(fresh, engine_dir=str(current)))
-        shutil.move(str(base), str(target))
+        with cfg.LOCK:
+            target = root / f"basalt-v{version}-windows-{arch()}"
+            suffix = 2
+            while os.path.lexists(target):
+                target = root / f"basalt-v{version}-windows-{arch()}-{suffix}"
+                suffix += 1
+            # Pin a repository-root selection using the latest raw settings, not the download snapshot.
+            fresh = cfg.read_stored() if cfg.SETTINGS_FILE.exists() else settings
+            selected = Path(fresh.get("engine_dir") or cfg.APP_DIR / "engines")
+            if selected.resolve() == root.resolve():
+                current = cfg.resolve_engine_dir(fresh)
+                if (current / "bin/basalt.exe").is_file() and current != root:
+                    cfg.save_engine_dir(fresh, str(current))
+            base.rename(target)
     except Exception:      # noqa: BLE001 -- 损坏的 zip 等
-        if target is not None and target.exists() and target.is_dir():
-            shutil.rmtree(target, ignore_errors=True)
+        # A failed rename may refer to someone else's directory. Only staging is ours.
         return None
     finally:
         shutil.rmtree(staging, ignore_errors=True)

@@ -8,7 +8,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import pyenv
+from . import engine_runtime, pyenv
 from . import settings as cfg
 
 STATE: dict = {
@@ -17,7 +17,7 @@ STATE: dict = {
 }
 _LOCK = threading.Lock()
 CUDA_ROOT = Path(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA")
-CUDA_DLLS = ("cublas64_13.dll", "cublasLt64_13.dll")
+CUDA_DLLS = engine_runtime.DLLS
 
 
 def status() -> dict:
@@ -44,19 +44,42 @@ def _set(**kwargs) -> None:
         STATE.update(kwargs)
 
 
-def start(target: str, settings: dict) -> tuple[bool, str]:
+def start(target: str, settings: dict, *, job: str = "") -> tuple[bool, str]:
+    folder = cfg.resolve_engine_dir(settings).resolve()
+    managed = engine_runtime.supported(folder)
+    if target == "runtime" and not managed:
+        return False, "此引擎不支持自动准备，请到设置中自检"
+    reserved = managed or (target == "python" and (folder / "uv.lock").is_file())
     with _LOCK:
         if STATE["running"]:
             return False, "已有修复任务在运行"
-        STATE.update(running=True, target=target, phase="start", log=[], error="", done=False,
+        if reserved:
+            try:
+                engine_runtime.reserve(folder)
+            except engine_runtime.NotReady as exc:
+                return False, str(exc)
+        STATE.update(running=True, target=target, job=job, phase="start", log=[], error="", done=False,
                      progress=0, status="准备中")
-    threading.Thread(target=_worker, args=(target, dict(settings or {})), daemon=True).start()
+    try:
+        snapshot = dict(settings, engine_dir=str(folder))
+        threading.Thread(target=_worker, args=(target, snapshot, reserved), daemon=True).start()
+    except RuntimeError:
+        if reserved:
+            engine_runtime.release()
+        _set(running=False, phase="error", error="启动修复失败", done=True)
+        return False, "启动修复失败"
     return True, "已开始"
 
 
-def _worker(target: str, settings: dict) -> None:
+def _worker(target: str, settings: dict, reserved: bool) -> None:
+    error = ""
     try:
-        if target == "python":
+        if target == "runtime":
+            folder = cfg.resolve_engine_dir(settings)
+            engine_runtime.prepare_reserved(folder, settings, _progress)
+            from . import engines
+            engines.runtime_repaired(folder)
+        elif target == "python":
             _fix_python(settings)
         elif target == "cuda":
             _fix_cuda(settings)
@@ -65,18 +88,21 @@ def _worker(target: str, settings: dict) -> None:
         else:
             raise RuntimeError("未知的修复项")
         _progress(100, "完成")
-        _set(running=False, phase="done", done=True)
     except Exception as exc:      # noqa: BLE001
-        _log(f"失败：{exc}")
-        _set(running=False, phase="error", done=True, error=str(exc), status=str(exc))
+        error = str(exc) if target != "runtime" or isinstance(exc, engine_runtime.NotReady) else "运行环境准备失败，请重新检测。"
+        _log(f"失败：{error}")
+    finally:
+        if reserved:
+            engine_runtime.release()
+        _set(running=False, phase="error" if error else "done", done=True, error=error, status=error or "完成")
 
 
-def _run(cmd: list[str], timeout: float, cwd: str | None = None) -> tuple[int, str]:
+def _run(cmd: list[str], timeout: float, cwd: str | None = None, env=None) -> tuple[int, str]:
     flags = 0x08000000 if os.name == "nt" else 0
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
                               errors="replace", timeout=timeout, creationflags=flags,
-                              cwd=cwd)
+                              cwd=cwd, env=env)
         return proc.returncode, (proc.stdout or "") + (proc.stderr or "")
     except Exception as exc:      # noqa: BLE001
         return 1, str(exc)
@@ -98,37 +124,58 @@ def _tail(text: str, limit: int = 1200) -> str:
 
 
 # ---------------- CUDA ----------------
-def find_cublas_dir(engine: Path, *, toolkit: bool = False) -> Path | None:
-    """找一个同时有 cublas64_13.dll / cublasLt64_13.dll 的目录。"""
-    candidates = [engine / "bin"]
+def cuda_candidates(*, toolkit: bool = False):
     for part in (os.environ.get("PATH") or "").split(os.pathsep):
         if part:
-            candidates.append(Path(part.strip('"')))
+            yield Path(part.strip('"'))
+    if toolkit:
+        yield from toolkit_candidates()
+
+
+def toolkit_candidates():
     env = os.environ.get("CUDA_PATH")
-    if toolkit and env:
-        candidates += [Path(env) / "bin" / "x64", Path(env) / "bin"]
-    if toolkit and CUDA_ROOT.is_dir():
+    if env:
+        yield from (Path(env) / "bin" / "x64", Path(env) / "bin")
+    if CUDA_ROOT.is_dir():
         for ver in sorted(CUDA_ROOT.glob("v13*"), reverse=True):
-            candidates += [ver / "bin" / "x64", ver / "bin"]
-    for d in candidates:
-        try:
-            if all((d / name).is_file() for name in CUDA_DLLS):
-                return d
-        except OSError:
-            continue
+            yield from (ver / "bin" / "x64", ver / "bin")
+
+
+def _path_cublas(*, toolkit: bool = False) -> Path | None:
+    # The first occurrence of either DLL wins. Never combine directories or skip a broken pair.
+    for directory in cuda_candidates(toolkit=toolkit):
+        if any(os.path.lexists(directory / name) for name in CUDA_DLLS):
+            if not engine_runtime.signed_pair(directory):
+                raise engine_runtime.NotReady("PATH 或 CUDA 工具包中的 cuBLAS 13 不完整，或签名、架构、版本不匹配。")
+            return directory
     return None
+
+
+def _checked_cublas_dir(engine: Path, *, toolkit: bool) -> Path | None:
+    engine = engine.resolve()
+    if engine_runtime._local_cuda(engine):
+        return engine / "bin"
+    return engine_runtime.shared_for(engine) or _path_cublas(toolkit=toolkit)
+
+
+def find_cublas_dir(engine: Path, *, toolkit: bool = False) -> Path | None:
+    """Discovery reports only verified pairs, including for engines without doctor support."""
+    try:
+        return _checked_cublas_dir(engine, toolkit=toolkit)
+    except (engine_runtime.NotReady, OSError):
+        return None
 
 
 def previous_cublas(engine: Path) -> Path | None:
     """只复用已登记引擎的完整 DLL 对，避免拼接来自不同版本的文件。"""
     from . import engines
-    if any((engine / "bin" / name).exists() for name in CUDA_DLLS):
+    if any(os.path.lexists(engine / "bin" / name) for name in CUDA_DLLS):
         return None
     for row in reversed(engines._load_registry()["items"]):
         if not row.get("path"):
             continue
         folder = Path(row["path"]) / "bin"
-        if (folder / "basalt.exe").is_file() and all((folder / n).is_file() for n in CUDA_DLLS):
+        if (folder / "basalt.exe").is_file() and engine_runtime.signed_pair(folder):
             return folder
     return None
 
@@ -146,7 +193,9 @@ def _copy_cublas(engine: Path) -> None:
             with (src / name).open("rb") as reader, dst.open("xb") as writer:
                 created.append(dst)
                 shutil.copyfileobj(reader, writer)
-    except OSError:
+        if not engine_runtime.signed_pair(engine / "bin"):
+            raise RuntimeError("复制后的 cuBLAS 13 校验未通过，请检查运行库。")
+    except (OSError, RuntimeError):
         for dst in created:
             dst.unlink(missing_ok=True)
         raise
@@ -188,12 +237,20 @@ def _persist_user_path(directory: Path) -> None:
 def _fix_cuda(settings: dict) -> None:
     _progress(8, "检查 CUDA 运行库")
     _log("检查 CUDA 13 运行库（cuBLAS）…")
-    engine = cfg.resolve_engine_dir(settings)
-    directory = find_cublas_dir(engine, toolkit=True)
+    engine = cfg.resolve_engine_dir(settings).resolve()
+    managed = engine_runtime.supported(engine)
+    if managed:
+        try:
+            engine_runtime._prepare_cuda(engine, settings)
+            return
+        except engine_runtime.NotReady as exc:
+            if str(exc) != engine_runtime.NO_CUDA:
+                raise
+    directory = None if managed else _checked_cublas_dir(engine, toolkit=True)
     if directory:
         _log(f"已找到 {directory}")
-        if directory == engine / "bin":
-            _log("引擎目录已有两个 cuBLAS 13 DLL，无需修改 PATH")
+        if directory in (engine / "bin", engine_runtime.shared_dir()):
+            _log("已有可用的 cuBLAS 13 运行库，无需修改 PATH")
             return
         if not _path_has(directory):
             _progress(70, "写入 PATH")
@@ -213,19 +270,15 @@ def _fix_cuda(settings: dict) -> None:
     _log(_tail(out, 800))
     if code != 0:
         raise RuntimeError("winget 安装失败，请手动安装 CUDA 13 工具包")
-    directory = find_cublas_dir(engine, toolkit=True)
-    if not directory:
-        # 安装器可能装在别处，再扫一遍常见版本目录
-        for ver in sorted(CUDA_ROOT.glob("v13*"), reverse=True):
-            for sub in ("bin/x64", "bin"):
-                cand = ver / sub
-                if all((cand / n).is_file() for n in CUDA_DLLS):
-                    directory = cand
-                    break
+    if managed:
+        engine_runtime._prepare_cuda(engine, settings)
+        return
+    directory = _checked_cublas_dir(engine, toolkit=True)
     if not directory:
         raise RuntimeError("安装完成但没找到 cublas64_13.dll，可能需要重启电脑后再试")
-    _progress(90, "写入 PATH")
-    _persist_user_path(directory)
+    if directory not in (engine / "bin", engine_runtime.shared_dir()) and not _path_has(directory):
+        _progress(90, "写入 PATH")
+        _persist_user_path(directory)
     _log("完成：CUDA 运行库已就绪，重新启动引擎即可")
 
 
@@ -298,18 +351,29 @@ def _find_uv(engine: Path, base_python: str = "") -> str:
 
 
 def _fix_python_uv(engine: Path, settings: dict) -> str:
-    """引擎带 uv.lock：优先 uv sync 到引擎自己的 .venv；不行就 pip 按 pyproject 版本装。"""
+    """已有环境只按锁文件重建；首次安装缺少 uv 时仍可用 pip 安装固定版本。"""
     _progress(10, "准备引擎环境")
+    engine = engine.resolve()
+    venv_dir = engine / ".venv"
+    venv_python = venv_dir / "Scripts" / "python.exe"
+    if os.path.lexists(venv_dir):
+        _progress(35, "检查已有 Python 环境，按需重建")
+        backup = engine_runtime._prepare_python(engine, repair=True)
+        if backup:
+            _log(f"原 Python 环境已备份至引擎目录的 {backup.parent.name}/.venv")
+        return str(venv_python)
+    engine_runtime.validate_lock(engine)
     spec, pins = pyenv.requirements(engine)
     info = pyenv.resolve(force=True, settings=settings)
     base = info.get("path") or ""
-    venv_dir = engine / ".venv"
-    venv_python = venv_dir / "Scripts" / "python.exe"
+    if os.path.lexists(venv_dir) or venv_dir.resolve() != venv_dir:
+        raise engine_runtime.NotReady("此版本的 Python 环境已改变，请重新检查后再修复。")
     uv = _find_uv(engine, base)
     if uv:
         _progress(35, "uv sync --locked（按 uv.lock 安装依赖）")
         _log(f"在引擎目录执行 uv sync --locked：{engine}")
-        code, out = _run([uv, "sync", "--locked"], 1800, cwd=str(engine))
+        code, out = _run([uv, "sync", "--locked", "--no-config", "--no-dev", "--no-install-project", "--no-build"],
+                         1800, cwd=str(engine), env=engine_runtime.uv_env(venv_dir))
         _log(_tail(out, 800))
         if code != 0 or not venv_python.is_file():
             raise RuntimeError("uv sync --locked 失败，请检查网络、Python 版本和引擎锁文件")
@@ -344,9 +408,9 @@ def _fix_python_uv(engine: Path, settings: dict) -> str:
 
 def _fix_python(settings: dict) -> None:
     engine = cfg.resolve_engine_dir(settings)
-    if (engine / "uv.lock").is_file() and (engine / "pyproject.toml").is_file():
+    if engine_runtime.supported(engine) or (engine / "uv.lock").is_file() or os.path.lexists(engine / ".venv"):
         _progress(8, "检查引擎环境")
-        _log(f"引擎使用 uv.lock，独立环境：{engine}")
+        _log(f"检查引擎锁文件和独立环境：{engine}")
         _fix_python_uv(engine, settings)
         pyenv.invalidate()
         _progress(95, "依赖已齐全")

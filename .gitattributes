@@ -1,0 +1,2 @@
+# Keep the checked-in checksum file byte-identical to the release asset on Windows.
+/release/SHA256SUMS.txt text eol=lf

@@ -1,12 +1,12 @@
 # Basalt Launcher
 
-> **Local build 0.3.11.1**, based on upstream 0.3.11. Defaults to [Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada/releases) for sm_89. See [Ada notes](ADA.md) for details. Upstream release links follow.
+> **Local build 0.3.11.6**, based on upstream 0.3.11. Defaults to Basalt-Ada for sm_89. See [Ada notes](ADA.md) for details.
 
 ## Basalt-Ada compatibility
 
 This repository is a compatibility-maintained build for **Basalt-Ada**. It uses Basalt-Ada as the default engine update source and targets Windows x64 systems with NVIDIA Ada Lovelace (sm_89). The launcher keeps the upstream Basalt management UI while adapting engine identification, switching, run parameters, self-checks, GPU selection and monitoring for Basalt-Ada. See [ADA.md](ADA.md) for the compatibility baseline, CUDA/cuBLAS requirements, Python range, known limits and rollback guidance.
 
-[![version](https://img.shields.io/badge/version-0.3.11-blue)](https://github.com/Hjialiang/basalt-launcher/releases)
+[![version](https://img.shields.io/badge/version-0.3.11.6-blue)](../../releases)
 [English](README.en.md) · [简体中文](README.md)
 
 A Windows GUI launcher for the [Basalt](https://github.com/jesdga95/basalt) inference engine: manage engine versions, pick `.basalt` model packs, tune launch parameters, watch hardware and engine metrics, and expose it on your LAN when needed. **It is not a chat product** — point your own agent or client at `http://127.0.0.1:8080/v1`.
@@ -25,20 +25,20 @@ Since 0.3.0 the UI runs in a **WebView2 window**: no extra Edge instance, no bro
 
 ### Basalt-Ada compatibility release
 
-The compatibility release for NVIDIA Ada Lovelace (sm_89) is **[v0.3.11.6-ada.1](https://github.com/as450535751/basalt-ada-launcher/releases/tag/v0.3.11.6-ada.1)**. It includes the borderless GPU panel fix and uses Basalt-Ada by default. Download `BasaltLauncher-Ada-v0.3.11.6-ada.1-windows-x64.zip` from the Release assets, extract it, and run `BasaltLauncher-Ada\BasaltLauncher-Ada.exe`. Use `SHA256SUMS.txt` to verify the exe and portable archive.
+Open [v0.3.11.6-ada.2](../../releases/tag/v0.3.11.6-ada.2) and choose a Windows x64 download under **Assets**. Install the engine and models separately. When upgrading, exit the previous launcher (including the tray icon) and keep its folder for rollback.
 
-Latest: **[v0.3.11](https://github.com/Hjialiang/basalt-launcher/releases/latest)**
-
-1. Download `BasaltLauncher-v0.3.11-windows-x64.zip`
+1. Download `BasaltLauncher-Ada-v0.3.11.6-ada.2-windows-x64.zip` and `SHA256SUMS.txt` from the same release, then [verify the download](#verifying-downloads)
 2. Extract to a writable folder (avoid `C:\Program Files` unless running as admin)
-3. Run `BasaltLauncher\BasaltLauncher.exe`
+3. Run `BasaltLauncher-Ada\BasaltLauncher-Ada.exe`
 
 ```
-BasaltLauncher\
-├─ BasaltLauncher.exe    bundles CPython; double-click to run
-├─ data\                 settings/logs/WebView2 data, created on first run
-└─ engines\              engine versions live here (default repository)
+BasaltLauncher-Ada\
+├─ BasaltLauncher-Ada.exe    bundles CPython; double-click to run
+├─ data\                     settings/logs/WebView2 data, created on first run
+└─ engines\                  engine versions live here (default repository)
 ```
+
+You can also download the standalone `BasaltLauncher-Ada.exe` and the checksum file. The EXE is byte-identical to the executable inside the archive. Use a separate writable folder to keep settings separate from older builds.
 
 Install or select an engine under **Engine management**, import a `.basalt` pack under **Models**, then start it from **Run**.
 
@@ -46,7 +46,7 @@ Notes:
 
 - The built-in window needs the **WebView2 Runtime** (bundled with Windows 11; installed with Edge on Windows 10). If missing, the launcher falls back to an Edge app window, then the default browser
 - Only the engine (`basalt.exe serve`) needs Python 3.12–3.14 and its dependencies; Self-check lists what is missing or differs from `uv.lock`, and can install it
-- The exe is unsigned; choose "Run anyway" if SmartScreen warns
+- The EXE is unsigned. Check the download source and checksum before running it
 
 ## Interface
 
@@ -131,7 +131,7 @@ Fallback chain:
 WebView2 window → Edge app window → default browser
 ```
 
-Clicking the X of the WebView2 window follows the close behaviour: ask every time (default; the prompt has a "Don't ask again" checkbox), exit the launcher and stop the engine it started while releasing the model's VRAM/RAM, or minimize to the system tray. From the tray icon you can reopen the window; right-click the tray icon to exit and stop the engine. The exit option also closes a background autostart instance so the engine and model resources are fully released. Edge/browser modes still exit on window heartbeat timeout and stop the engine. Launching again focuses the existing window instead of starting a second server.
+Clicking the X of the WebView2 window follows the close behaviour: ask every time (default; the prompt has a "Don't ask again" checkbox), exit the launcher and stop the engine it started while releasing the model's VRAM/RAM, or minimize to the system tray. After minimizing to the tray, double-click the launcher shortcut or click the tray icon to restore the existing window and its web content. This keeps the same server running. Right-click the tray icon to exit and stop the engine. The exit option also closes a background autostart instance so the engine and model resources are fully released. Edge/browser modes still exit on window heartbeat timeout and stop the engine.
 
 ![Settings · window](docs/settings-window-en.png)
 
@@ -186,6 +186,7 @@ Mechanically: Chinese is the source copy, the other locales are `"Chinese source
 - `data\` is created locally: settings, logs, run configs, WebView2 data; it is gitignored
 - It contains the access code, API key and session state — never commit it
 - The server binds `127.0.0.1` unless LAN access is explicitly enabled
+- The Activity page is restricted to loopback access. After selecting a request, its detail view shows the complete original request/response JSON while the engine retains an intact record; monitor read limits still apply, and the launcher does not write these payloads to its logs.
 
 ## Running from source
 
@@ -198,31 +199,38 @@ python -m launcher.main                # or .\run.ps1 / start.bat
 
 ## Build and release
 
-Releases are a zip containing a self-contained single-file exe and two empty folders:
+Run these commands from the source root. The offline check compares the version in `launcher/__init__.py` with the Windows version resource, documentation and release configuration. The build generates `.version_info.txt` locally. If you have an older copy, refresh it with `python -B tools/make_version_info.py` before running the check.
 
 ```powershell
+python -B tools/test_version_sync.py
 python -m pip install pyinstaller pywebview psutil
 powershell -ExecutionPolicy Bypass -File tools\build.ps1 -Package
-# -> dist\BasaltLauncher-v<version>-windows-x64.zip (~13.8 MB)
 ```
 
-Exe only: `tools\build.ps1`. Deploy to a local workspace: `tools\deploy.ps1 -Exe`.
+The outputs in `dist\` are `BasaltLauncher.exe`, `BasaltLauncher-Ada-<tag>-windows-x64.zip` and `SHA256SUMS.txt`. Local builds default to `v<source version>-ada.2`. `tools\package.ps1` checks the EXE version, compares the SHA-256 digests of the standalone and archived executables, and lists only the EXE and ZIP in the checksum file. For the EXE alone, run `tools\build.ps1`. To deploy to a local workspace, run `tools\deploy.ps1 -Exe`.
 
 ### Verifying downloads
 
-Releases are unsigned; SmartScreen shows "unknown publisher" on first run — choose "Run anyway". To verify integrity:
+Open PowerShell in your download folder and run the command for the file you downloaded:
 
 ```powershell
-Get-FileHash .\BasaltLauncher-v<version>-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\BasaltLauncher-Ada-v0.3.11.6-ada.2-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\BasaltLauncher-Ada.exe -Algorithm SHA256
 ```
 
-Compare with `SHA256SUMS.txt` on the release, and verify provenance:
+Compare the result with the entry for that filename in `SHA256SUMS.txt` from the same release. If they differ, do not run the download. This release uses the three tested files in the tag's [release directory](release/). Independent builds can have different checksums.
+
+### Automated builds and releases
+
+`.github/workflows/release.yml` builds tags matching `v<source version>` or `v<source version>-ada.<positive integer>`. If the tag already contains a matching portable ZIP, the workflow uploads an independent build and provenance to Actions and leaves the tested snapshot for manual publication. Other matching tags automatically publish the new build. Manual workflow runs only upload artifacts.
+
+To verify a build downloaded from **Actions**, run this command from the repository root:
 
 ```bash
-gh attestation verify BasaltLauncher-v<version>-windows-x64.zip --repo Hjialiang/basalt-launcher
+gh attestation verify BasaltLauncher-Ada-v0.3.11.6-ada.2-windows-x64.zip --repo "$(gh repo view --json nameWithOwner --jq .nameWithOwner)"
 ```
 
-The release workflow lives in `.github/workflows/release.yml`: pushing a `v*` tag builds on a clean Windows runner, writes SHA256SUMS, attaches build provenance and publishes the release. The winget manifest is at `packaging/winget/Hjialiang.BasaltLauncher.yaml`.
+The winget manifest in `packaging/winget/` is a draft. It still needs the public download URL and the verified ZIP checksum before use.
 
 ## Project layout
 

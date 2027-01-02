@@ -483,6 +483,71 @@ def open_edge(url: str, settings: dict) -> str:
     return open_browser(url)
 
 
+def _read_close_settings(fallback: dict) -> dict:
+    """只读获取关闭弹窗所需的最新配置；不触发自动探测写盘，也不覆写损坏文件。"""
+    try:
+        with cfg.LOCK:
+            if not os.path.lexists(cfg.SETTINGS_FILE):
+                return fallback
+            stored = cfg.read_stored()
+    except Exception:      # noqa: BLE001
+        return fallback
+    merged = dict(cfg.DEFAULTS)
+    merged.update(stored)
+    return merged
+
+
+def _save_window_close_action(choice: str) -> None:
+    """持锁重读最新原始配置并仅更新 window_close_action，避免旧快照覆盖并发修改。"""
+    action = str(choice or "").strip().lower()
+    if action not in ("exit", "tray"):
+        raise ValueError(f"无效的关闭窗口行为：{choice}")
+    with cfg.LOCK:
+        if os.path.lexists(cfg.SETTINGS_FILE):
+            stored = cfg.read_stored()
+            updated = dict(stored, window_close_action=action)
+        else:
+            updated = {"window_close_action": action}
+        cfg._write_json(cfg.SETTINGS_FILE, updated)
+
+
+def _save_window_geometry(geometry: dict) -> None:
+    """持锁重读原始配置后仅更新窗口几何；损坏文件直接失败并保留原文件。"""
+    with cfg.LOCK:
+        if os.path.lexists(cfg.SETTINGS_FILE):
+            stored = cfg.read_stored()
+        else:
+            stored = {}
+        updated = dict(stored, window_geometry=geometry)
+        cfg._write_json(cfg.SETTINGS_FILE, updated)
+
+
+def _resolve_close_action(fallback_settings: dict, *, parent_hwnd=None, icon_path=None,
+                          ask_fn=None, log_fn=None) -> str | None:
+    """决定窗口关闭行为（'exit' / 'tray' / None 表示取消），勾选记住时只更新该字段。"""
+    emit = log if log_fn is None else log_fn
+    current = _read_close_settings(fallback_settings)
+    action = str(current.get("window_close_action") or "ask").strip().lower()
+    if action not in ("ask", "exit", "tray"):
+        action = "ask"
+    if action != "ask":
+        return action
+    from . import tray as tray_mod
+    ask = tray_mod.ask_close_action if ask_fn is None else ask_fn
+    hwnd = parent_hwnd() if callable(parent_hwnd) else parent_hwnd
+    choice, remember = ask(hwnd, tray_mod.language_for(current),
+                           log=emit, icon_path=icon_path, theme=current.get("theme"))
+    if choice not in ("exit", "tray"):
+        return None
+    if remember:
+        try:
+            _save_window_close_action(choice)
+            emit("关闭窗口行为已记住：" + ("退出并停止引擎" if choice == "exit" else "最小化到托盘"))
+        except Exception as exc:      # noqa: BLE001
+            emit(f"保存关闭窗口行为失败：{exc}")
+    return choice
+
+
 def open_native(url: str, settings: dict, start_in_tray: bool = False) -> None:
     """WebView2 原生窗口；阻塞到窗口关闭。"""
     import webview as wv
@@ -555,18 +620,20 @@ def open_native(url: str, settings: dict, start_in_tray: bool = False) -> None:
 
     def _on_webview_ui(callback) -> bool:
         """把 CoreWebView2 操作切回 WinForms UI 线程。"""
-        native, _, _ = _webview_native()
-        if native is None:
-            return False
         try:
+            # 这里不要通过 _webview_native() 取得宿主：暂停后的 CoreWebView2
+            # 属性在个别 Runtime 上可能短暂读取失败，但 WinForms 宿主仍然
+            # 有效，恢复操作仍应能够排队到它的 UI 线程。
+            native = getattr(window, "native", None)
+            if native is None:
+                log("WebView2 UI 宿主尚未就绪，无法调度暂停/恢复")
+                return False
             if bool(getattr(native, "InvokeRequired", False)):
-                from System import Action
-                begin_invoke = getattr(native, "BeginInvoke", None)
-                if callable(begin_invoke):
-                    begin_invoke(Action(callback))
-                else:
-                    from System import Func, Type
-                    native.Invoke(Func[Type](callback))
+                # 与 pywebview WinForms 后端保持相同的委托和同步调度方式。
+                # BeginInvoke 在窗口刚从 SW_HIDE 恢复时可能拒绝委托，
+                # Invoke 会等待同一 UI 线程实际完成恢复。
+                from System import Func, Type
+                native.Invoke(Func[Type](callback))
             else:
                 callback()
             return True
@@ -721,14 +788,13 @@ def open_native(url: str, settings: dict, start_in_tray: bool = False) -> None:
             return
         webview_suspend["hidden"] = False
         webview_suspend["hide_window_pending"] = False
-        _set_webview_visible(True)
-        webview_suspend["webview_hidden"] = False
+        webview_suspend["webview_hidden"] = not _set_webview_visible(True)
         if webview_suspend["inflight"]:
             webview_suspend["resume_requested"] = True
             return
+        webview_suspend["resume_requested"] = False
         if not webview_suspend["suspended"]:
             return
-        webview_suspend["resume_requested"] = False
         _, _, core = _webview_native()
         if core is None:
             log("WebView2 Core 尚未就绪，保留原有窗口恢复行为")
@@ -750,6 +816,20 @@ def open_native(url: str, settings: dict, start_in_tray: bool = False) -> None:
                 log(f"WebView2 已恢复（状态读取失败：{exc}）")
         except Exception as exc:      # noqa: BLE001
             log(f"调用 WebView2 恢复失败：{exc}")
+
+    def _on_host_visible(sender, _event) -> None:
+        # 快捷方式的第二个进程只能 ShowWindow，无法访问本进程的恢复回调。
+        # 在宿主自己的 UI 线程恢复控件；暂停尚未结束时由完成回调补做 Resume。
+        if closing_state["exiting"] or not sender.Visible:
+            return
+        if webview_suspend["hidden"] or webview_suspend["webview_hidden"] or webview_suspend["suspended"]:
+            _resume_webview_ui()
+
+    def _watch_host_visibility() -> None:
+        # before_show 在 WinForms 创建宿主后、第一次显示前同步触发。
+        native = window.native
+        native.VisibleChanged += _on_host_visible
+        native.Activated += _on_host_visible
 
     def _restore_webview_ui() -> None:
         """在 WinForms UI 线程先恢复宿主，再显示控件并恢复 Core。"""
@@ -817,27 +897,10 @@ def open_native(url: str, settings: dict, start_in_tray: bool = False) -> None:
     def _on_closing():
         if closing_state["exiting"]:
             return True
-        try:
-            current = cfg.load()
-        except Exception:      # noqa: BLE001
-            current = settings
-        action = str(current.get("window_close_action") or "ask").strip().lower()
-        if action not in ("ask", "exit", "tray"):
-            action = "ask"
-        if action == "ask":
-            from . import tray as tray_mod
-            choice, remember = tray_mod.ask_close_action(_window_handle(), tray_mod.language_for(current),
-                                                         log=log, icon_path=icon, theme=current.get("theme"))
-            if choice not in ("exit", "tray"):
-                return False
-            if remember:
-                try:
-                    current["window_close_action"] = choice
-                    cfg.save(current)
-                    log("关闭窗口行为已记住：" + ("退出并停止引擎" if choice == "exit" else "最小化到托盘"))
-                except Exception as exc:      # noqa: BLE001
-                    log(f"保存关闭窗口行为失败：{exc}")
-            action = choice
+        action = _resolve_close_action(settings, parent_hwnd=_window_handle,
+                                       icon_path=icon, log_fn=log)
+        if action not in ("exit", "tray"):
+            return False
         if action == "tray":
             try:
                 t = _ensure_tray()
@@ -858,6 +921,9 @@ def open_native(url: str, settings: dict, start_in_tray: bool = False) -> None:
         window.events.closing += _on_closing
     except Exception as exc:      # noqa: BLE001
         log(f"注册窗口关闭事件失败：{exc}")
+
+    if hasattr(window.events, "before_show"):
+        window.events.before_show += _watch_host_visibility
 
     pending_show = False
     if start_in_tray:
@@ -907,10 +973,7 @@ def open_native(url: str, settings: dict, start_in_tray: bool = False) -> None:
         geo = box.get("geometry")
         if geo:
             try:
-                current = cfg.load()
-                if current.get("window_geometry") != geo:
-                    current["window_geometry"] = geo
-                    cfg.save(current)
+                _save_window_geometry(geo)
             except Exception:      # noqa: BLE001
                 pass
 

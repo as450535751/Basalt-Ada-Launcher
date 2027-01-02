@@ -1,9 +1,6 @@
 name: release
 
-# 打 tag（v1.2.3）时自动构建，打包成 BasaltLauncher-v<版本>-windows-x64.zip
-# （内含 BasaltLauncher.exe 与空的 data/、engines/ 目录），生成 SHA256SUMS、
-# 附加构建溯源证明，并发布到 Release。
-# 也可以手动触发：Actions -> release -> Run workflow（只产出 artifact，不建 Release）。
+# 标签已有同名验收包时保留给人工发布。手动运行只上传 artifact。
 
 on:
   push:
@@ -30,42 +27,56 @@ jobs:
       - name: Install PyInstaller
         run: python -m pip install --disable-pip-version-check pyinstaller pywebview psutil
 
-      - name: Build exe and zip package
+      - name: Build exe
         shell: pwsh
-        run: ./tools/build.ps1 -Package
+        run: ./tools/build.ps1
 
-      - name: Checksums
+      - name: Check version and release configuration
+        run: python -B tools/test_version_sync.py
+
+      - name: Package and verify this build
+        id: package
         shell: pwsh
-        run: ./tools/checksums.ps1
+        run: |
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME }
+          $zip = ./tools/package.ps1 -Exe dist/BasaltLauncher.exe -Tag $tag
+          "zip=$(Split-Path -Leaf $zip)" >> $env:GITHUB_OUTPUT
 
       - name: Build provenance attestation
         uses: actions/attest-build-provenance@v2
         with:
-          subject-path: dist/BasaltLauncher-v*-windows-x64.zip
+          subject-path: |
+            dist/BasaltLauncher.exe
+            dist/${{ steps.package.outputs.zip }}
+            dist/SHA256SUMS.txt
 
-      - name: Upload artifact (manual runs)
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: BasaltLauncher
+          if-no-files-found: error
           path: |
             dist/BasaltLauncher.exe
-            dist/BasaltLauncher-v*-windows-x64.zip
+            dist/${{ steps.package.outputs.zip }}
             dist/SHA256SUMS.txt
 
+      # A matching, checked-in ZIP reserves the release for the tested snapshot.
+      # The independent CI build and its attestations stay available in Actions.
       - name: Publish release
-        if: startsWith(github.ref, 'refs/tags/')
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') && hashFiles(format('release/{0}', steps.package.outputs.zip)) == ''
         uses: softprops/action-gh-release@v2
         with:
+          fail_on_unmatched_files: true
           files: |
-            release/BasaltLauncher-Ada.exe
-            release/BasaltLauncher-Ada-v0.3.11.6-ada.1-windows-x64.zip
-            release/SHA256SUMS.txt
+            dist/BasaltLauncher.exe
+            dist/${{ steps.package.outputs.zip }}
+            dist/SHA256SUMS.txt
           generate_release_notes: true
           body: |
             Basalt-Ada 兼容版，面向 Windows x64 NVIDIA Ada Lovelace（sm_89）。
 
-            本版包含 GPU 面板无边框修复，默认接入 Basalt-Ada。解压即用：
-            `BasaltLauncher-Ada-v0.3.11.6-ada.1-windows-x64.zip`
+            默认接入 Basalt-Ada。下载 `${{ steps.package.outputs.zip }}` 解压即用，
+            或单独下载 `BasaltLauncher.exe`。两份程序仅文件名不同。
 
             压缩包内容：
 
@@ -78,11 +89,11 @@ jobs:
 
             校验下载：
             ```powershell
-            Get-FileHash .\BasaltLauncher-Ada-v0.3.11.6-ada.1-windows-x64.zip -Algorithm SHA256
+            Get-FileHash .\${{ steps.package.outputs.zip }} -Algorithm SHA256
             ```
             与附件里的 `SHA256SUMS.txt` 对比。
 
             验证构建来源：
             ```bash
-            gh attestation verify BasaltLauncher-v<版本>-windows-x64.zip --repo ${{ github.repository }}
+            gh attestation verify ${{ steps.package.outputs.zip }} --repo ${{ github.repository }}
             ```

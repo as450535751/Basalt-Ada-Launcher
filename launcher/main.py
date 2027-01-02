@@ -11,6 +11,7 @@ from pathlib import Path
 from . import api
 from . import engine as eng
 from . import engines
+from .model_idle import controller
 from . import profiles
 from . import settings as cfg
 from . import window as winmod
@@ -142,6 +143,7 @@ def main(argv=None) -> int:
     preferred = args.port or int(settings.get("ui_port") or 8799)
     bind_host = "0.0.0.0" if settings.get("web_lan") else "127.0.0.1"
     port = start_ui(preferred, bind_host, settings)
+    controller.start()
     if port != preferred:
         log(f"端口 {preferred} 已预留或不可用，界面改用 {port}")
     threading.Thread(target=engines.auto_check, args=(api.QUIT,),
@@ -224,6 +226,7 @@ def main(argv=None) -> int:
         log("收到 Ctrl+C")
     finally:
         # 退出路径（关闭窗口、托盘菜单退出、Ctrl+C、窗口看门狗）都释放启动器打开的引擎。
+        controller.close()
         try:
             current = cfg.load()
         except Exception:      # noqa: BLE001

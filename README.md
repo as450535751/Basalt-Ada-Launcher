@@ -1,12 +1,14 @@
 # Basalt 启动器
 
-> **本地修改版 0.3.11.1**：基于上游 0.3.11，默认接入 [Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada/releases)。更新源、环境要求和回退方法见 [Ada 兼容说明](ADA.md)。下文保留了上游功能介绍与发布链接。
+> **本地修改版 0.3.11.6**：基于上游 0.3.11，默认接入 Basalt-Ada。更新源、环境要求和回退方法见 [Ada 兼容说明](ADA.md)。
 
 ## Basalt-Ada 兼容说明
 
+当前源码在本机「运行」页提供 **模型配置方案** 和 **显存调度**。同一模型可保存、比较和切换多套参数，或恢复上次成功启动的配置。空闲自动卸载默认关闭；启用后可保留 API 并按需加载。操作和兼容边界见[模型配置方案与显存调度](docs/model-tools.md)。
+
 本仓库是针对 **Basalt-Ada** 做的兼容维护版，默认将 Basalt-Ada 作为引擎更新源，面向 NVIDIA Ada Lovelace（sm_89）Windows x64 环境。启动器保留上游 Basalt 的管理界面，同时适配 Basalt-Ada 的版本识别、引擎切换、运行参数、自检、GPU 选择与监测流程。兼容基准、CUDA/cuBLAS 要求、Python 版本范围、已知限制以及回退方法见 [ADA.md](ADA.md)。
 
-[![version](https://img.shields.io/badge/version-0.3.11-blue)](https://github.com/Hjialiang/basalt-launcher/releases)
+[![version](https://img.shields.io/badge/version-0.3.11.6-blue)](../../releases)
 [简体中文](README.md) · [English](README.en.md)
 
 给 [Basalt](https://github.com/jesdga95/basalt) 推理引擎做的 Windows 图形启动器：管理引擎版本、挑选 `.basalt` 模型、调启动参数、看硬件与引擎指标，需要时开局域网访问。**它不提供对话产品**——对话交给你的 Agent 或客户端，用界面给出的 `http://127.0.0.1:8080/v1` 接入。
@@ -25,20 +27,20 @@
 
 ### Basalt-Ada 兼容版
 
-针对 NVIDIA Ada Lovelace（sm_89）的兼容版 Release：**[v0.3.11.6-ada.1](https://github.com/as450535751/basalt-ada-launcher/releases/tag/v0.3.11.6-ada.1)**。该版本包含 GPU 面板无边框修复，默认接入 Basalt-Ada；请下载 Release 附件里的 `BasaltLauncher-Ada-v0.3.11.6-ada.1-windows-x64.zip`，解压后运行 `BasaltLauncher-Ada\BasaltLauncher-Ada.exe`。`SHA256SUMS.txt` 可用于核对 exe 与便携包完整性。
+打开 [v0.3.11.6-ada.2 发布页](../../releases/tag/v0.3.11.6-ada.2)，在 **Assets** 下选择 Windows x64 版本。引擎和模型需另行安装。升级前请退出旧版（包括托盘），保留原目录以便回退。
 
-最新版本：**[v0.3.11](https://github.com/Hjialiang/basalt-launcher/releases/latest)**
-
-1. 下载 `BasaltLauncher-v0.3.11-windows-x64.zip`
+1. 下载 `BasaltLauncher-Ada-v0.3.11.6-ada.2-windows-x64.zip` 和同一版本的 `SHA256SUMS.txt`，按下文[校验下载](#校验下载)
 2. 解压到任意可写目录（不要放 `C:\Program Files`，除非用管理员运行）
-3. 双击 `BasaltLauncher\BasaltLauncher.exe`
+3. 双击 `BasaltLauncher-Ada\BasaltLauncher-Ada.exe`
 
 ```
-BasaltLauncher\
-├─ BasaltLauncher.exe    内置 Python 运行时，双击即用
-├─ data\                 首次运行后写入设置/日志/WebView2 数据
-└─ engines\              引擎版本装在这里（默认仓库）
+BasaltLauncher-Ada\
+├─ BasaltLauncher-Ada.exe    内置 Python 运行时，双击即用
+├─ data\                     首次运行后写入设置/日志/WebView2 数据
+└─ engines\                  引擎版本装在这里（默认仓库）
 ```
+
+也可下载独立的 `BasaltLauncher-Ada.exe` 和校验清单。它与便携包内的程序逐字节相同。请将程序放在单独的可写目录，避免与旧版共用设置。
 
 启动后先在「引擎管理」里安装或选择引擎，再在「模型管理」导入 `.basalt`，就可以在「运行」页启动模型了。
 
@@ -46,7 +48,7 @@ BasaltLauncher\
 
 - 内置窗口需要 **WebView2 Runtime**。Windows 11 自带；Windows 10 随 Edge 安装。缺失时自动回退到 Edge 应用窗口，再不行用默认浏览器，功能不受影响
 - 只有引擎 `basalt.exe serve` 需要 Python 3.12–3.14 和依赖；缺什么或版本与 `uv.lock` 不一致，自检会列出来，也可以直接点「一键安装/修复」
-- 发行包未签名，SmartScreen 提示「未知发布者」时选「仍要运行」
+- 发行包未签名，运行前请确认下载来源并核对校验值
 
 ## 界面
 
@@ -131,7 +133,7 @@ CPU / 内存 / 磁盘 / 网络 / GPU 负载 / GPU 显存六项实时指标，每
 WebView2 内置窗口 → Edge 应用窗口 → 默认浏览器
 ```
 
-点击 WebView2 窗口的 X 时按「关闭行为」执行：每次询问（默认，可在提示里勾选「下次不再提醒」）、退出启动器并停止由它启动的引擎并释放大模型显存/内存，或最小化到系统托盘。最小化后可从托盘图标重新打开窗口，右键托盘图标可退出并停止引擎；退出选项也会关闭后台自启实例，确保引擎和模型资源全部释放。Edge/浏览器模式仍按窗口心跳超时退出并停止引擎。重复启动只会聚焦已有窗口，不会起第二个服务。
+点击 WebView2 窗口的 X 时按「关闭行为」执行：每次询问（默认，可在提示里勾选「下次不再提醒」）、退出启动器并停止由它启动的引擎并释放大模型显存/内存，或最小化到系统托盘。最小化到托盘后，双击启动器快捷方式或点击托盘图标都可以恢复原窗口和网页内容，不会启动第二个服务。右键托盘图标可退出并停止引擎；退出选项也会关闭后台自启实例，确保引擎和模型资源全部释放。Edge/浏览器模式仍按窗口心跳超时退出并停止引擎。
 
 ![设置 · 窗口](docs/settings-window.png)
 
@@ -190,6 +192,7 @@ engines\
 - `data\` 在本机生成：设置、日志、运行配置、WebView2 数据；已被 `.gitignore` 排除
 - 里面有访问码、API Key 和会话信息，不要提交
 - 默认只监听 `127.0.0.1`；只有显式开启「局域网访问」才会监听 `0.0.0.0`
+- 「请求监控」只允许本机回环访问。选中请求后可以预览消息和输出。原始请求/响应 JSON 和完整思考默认收起，展开后可能含敏感信息。读取受引擎保留范围和接口大小上限约束，启动器不会把请求详情写入日志。详见[请求监控说明](ADA.md#请求监控)。
 
 ## 从源码运行
 
@@ -202,31 +205,38 @@ python -m launcher.main                # 或 .\run.ps1 / start.bat
 
 ## 构建与发布
 
-发行包是 zip，里面是自包含的单文件 exe 加两个空目录：
+在源码根目录运行。离线检查会核对 `launcher/__init__.py` 的版本、Windows 版本资源、文档及发布路径。`.version_info.txt` 由构建脚本生成，未纳入版本控制。若本地保留了旧版本资源，可运行 `python -B tools/make_version_info.py` 更新后再检查。
 
 ```powershell
+python -B tools/test_version_sync.py
 python -m pip install pyinstaller pywebview psutil
 powershell -ExecutionPolicy Bypass -File tools\build.ps1 -Package
-# 产物：dist\BasaltLauncher-v<版本>-windows-x64.zip（约 13.8 MB）
 ```
 
-只构建 exe：`tools\build.ps1`。发布到本机工作区（调试用）：`tools\deploy.ps1 -Exe`。
+`dist\` 下生成 `BasaltLauncher.exe`、`BasaltLauncher-Ada-<标签>-windows-x64.zip` 和 `SHA256SUMS.txt`。本地默认标签为 `v<源码版本>-ada.2`。`tools\package.ps1` 会检查 EXE 版本、比对包内外程序的 SHA-256，并只为这两个文件生成校验清单。只构建 EXE 可运行 `tools\build.ps1`；本机调试部署可运行 `tools\deploy.ps1 -Exe`。
 
 ### 校验下载
 
-发行版未签名，SmartScreen 会提示「未知发布者」，选「仍要运行」即可。想确认完整性：
+在下载目录打开 PowerShell，按下载的文件选择一条命令：
 
 ```powershell
-Get-FileHash .\BasaltLauncher-v<版本>-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\BasaltLauncher-Ada-v0.3.11.6-ada.2-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\BasaltLauncher-Ada.exe -Algorithm SHA256
 ```
 
-与 Release 附件里的 `SHA256SUMS.txt` 对照；构建来源可以验证：
+与同一 Release 的 `SHA256SUMS.txt` 中同名文件的记录比对。若不一致，请勿运行。此版的三个附件来自标签内已验收的 [release 目录](release/)。另行编译会产生不同的校验值。
+
+### 自动构建与发布
+
+`.github/workflows/release.yml` 在推送 `v<源码版本>` 或 `v<源码版本>-ada.<正整数>` 标签时构建。若仓库已有该标签的同名便携 ZIP，工作流仅提供独立构建的 Actions 产物与溯源证明，保留已验收的附件供手动发布。其余匹配的标签自动发布当次构建产物。手动触发工作流只生成构建产物。
+
+以下命令仅适用于从 **Actions** 下载的构建包，在仓库根目录运行：
 
 ```bash
-gh attestation verify BasaltLauncher-v<版本>-windows-x64.zip --repo Hjialiang/basalt-launcher
+gh attestation verify BasaltLauncher-Ada-v0.3.11.6-ada.2-windows-x64.zip --repo "$(gh repo view --json nameWithOwner --jq .nameWithOwner)"
 ```
 
-发布流程在 `.github/workflows/release.yml`：打 `v*` tag 后由 GitHub Actions 在干净的 Windows 运行器上构建、生成 SHA256SUMS、写入构建溯源、发布 Release。winget 清单在 `packaging/winget/Hjialiang.BasaltLauncher.yaml`。
+`packaging/winget/` 中的清单仍是草稿，实际使用前需填写正式发布地址及对应的 ZIP 校验值。
 
 ## 项目结构
 

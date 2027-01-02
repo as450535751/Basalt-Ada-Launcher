@@ -359,12 +359,17 @@ def engine_bin(settings: dict) -> Path:
 
 
 def engine_ready(settings: dict) -> tuple[bool, str]:
+    from . import engine_runtime
     exe = engine_bin(settings)
     if not exe.exists():
         return False, f"找不到引擎：{exe}"
+    if engine_runtime.busy(exe.parent.parent):
+        return False, "正在准备引擎运行环境，完成后请重试。"
     from . import pyenv
     python = pyenv.effective(settings)
     if not python or not Path(python).exists():
+        if engine_runtime.supported(exe.parent.parent):
+            return False, "缺少服务端 Python，请到「引擎管理」点击「准备运行环境」。"
         return False, "找不到可用的服务端 Python（自检里看「服务端 Python」一项）"
     return True, ""
 

@@ -11,7 +11,7 @@
 # degrades gracefully and shows "需要 psutil".
 param(
     [switch]$Console,   # build with a console window (useful for debugging)
-    [switch]$Package    # also produce dist\BasaltLauncher-v<version>-windows-x64.zip
+    [switch]$Package    # also produce dist\BasaltLauncher-Ada-<tag>-windows-x64.zip and SHA256SUMS.txt
 )
 
 $ErrorActionPreference = 'Stop'

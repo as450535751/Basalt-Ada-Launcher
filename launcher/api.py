@@ -18,12 +18,13 @@ from pathlib import Path
 
 from . import engine as eng
 from . import engines as engm
-from . import fixers
+from . import engine_runtime, fixers
 from . import window as winmod
 from . import __version__ as LAUNCHER_VERSION
 from . import hub
 from . import listeners
 from . import models as mod
+from . import model_idle, model_tools
 from . import net
 from . import probe
 from . import planner, planning
@@ -35,6 +36,7 @@ from . import pyenv
 from . import releases
 from . import settings as cfg
 from . import activity, service, telemetry
+from . import workbench_api
 from .timings import request_timings, response_timings
 from . import auth as login
 from . import autostart
@@ -81,9 +83,35 @@ def _commit_engine_switch(expected: str, target: str) -> tuple[dict | None, str]
         if eng.manager.running():
             return None, "引擎正在运行，请先停止再切换"
         previous = cfg.resolve_engine_dir(current)
+        selected = cfg.resolve_engine_dir({"engine_dir": target})
+        if engm.installing() or engine_runtime.busy(previous) or engine_runtime.busy(selected):
+            return None, "引擎正在安装或准备运行环境，请稍后再切换"
+        if not (selected / "bin/basalt.exe").is_file():
+            return None, "目标引擎已改变，请重新检测"
         if (previous / "bin" / "basalt.exe").is_file():
             engm.register(previous, "local")
         return cfg.save_engine_dir(current, target), ""
+
+
+def _stored_settings(fallback: dict | None = None) -> dict:
+    """在设置锁内读取待增量修改的原始配置，失败时拒绝覆盖现有文件。"""
+    if os.path.lexists(cfg.SETTINGS_FILE):
+        return cfg.read_stored()
+    source = fallback or {}
+    return {key: value for key, value in source.items() if key in cfg.DEFAULTS}
+
+
+def _settings_view(stored: dict) -> dict:
+    """把原始配置转换成响应和业务逻辑使用的有效设置，不触发二次写盘。"""
+    return cfg._load(stored=stored)
+
+
+def _write_incremental_settings(stored: dict, values: dict) -> dict:
+    """保留未知扩展字段，只把已知设置字段增量写回并返回有效视图。"""
+    updated = dict(stored)
+    updated.update({key: value for key, value in values.items() if key in cfg.DEFAULTS})
+    cfg._write_json(cfg.SETTINGS_FILE, updated)
+    return _settings_view(updated)
 
 
 def display_meta(settings: dict, state: dict) -> dict:
@@ -287,7 +315,8 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---------- 局域网访问控制 ----------
     def _remote(self) -> bool:
-        return self.client_address[0] not in ("127.0.0.1", "::1")
+        address = getattr(self, "client_address", ("127.0.0.1", 0))
+        return address[0] not in ("127.0.0.1", "::1")
 
     # 登录页自己能用的资源；其余一律要过闸门
     PUBLIC_PAGES = (
@@ -376,10 +405,10 @@ class Handler(BaseHTTPRequestHandler):
             return True
         return login.session_valid(self._session_token())
 
-    def _require_auth(self) -> bool:
+    def _require_auth(self, code: int = 401) -> bool:
         if self._authorized():
             return True
-        self._json({"ok": False, "auth_required": True, "error": "需要登录"}, 401)
+        self._json({"ok": False, "auth_required": True, "error": "需要登录"}, code)
         return False
 
     def _static(self, rel: str) -> None:
@@ -457,7 +486,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/state":
             status = eng.manager.status(settings, **request_target(query))
             active = engm.active_engine(settings)
-            python = pyenv.resolve(settings=settings)
+            python = {} if engine_runtime.busy(cfg.resolve_engine_dir(settings)) else pyenv.resolve(settings=settings)
             update = engm.cached_update(settings)
             host, port = self.server.server_address
             self._json({
@@ -476,6 +505,9 @@ class Handler(BaseHTTPRequestHandler):
                 },
                 "autostart": {"enabled": autostart.enabled(), "command": autostart.current()},
                 "web": {
+                    "workbenches_local": workbench_api.available(self),
+                    "model_idle": (model_idle.controller.view() if getattr(self, "headers", None)
+                                   and activity.local_view(self) else None),
                     "host": host, "url": f"http://127.0.0.1:{port}/",
                     "lan": host == "0.0.0.0",
                     "token": str(settings.get("web_token") or ""),
@@ -507,6 +539,7 @@ class Handler(BaseHTTPRequestHandler):
             rows = engm.scan(settings)
             self._json({
                 "ok": True,
+                "runtime_local": activity.local_view(self),
                 "root": str(engm.repo_root(settings)),
                 "mirrors": engm.MIRRORS,
                 "engines": rows,
@@ -523,6 +556,10 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/engines/download/status":
             self._json({"ok": True, "download": engm.download_status()})
             return
+        if workbench_api.matches(path):
+            return workbench_api.handle(self, path)
+        if path == "/api/model-presets":
+            return model_tools.handle(self, path, machine_info)
         if path == "/api/activity":
             if not activity.local_view(self):
                 self._json({"ok": False, "reason": "local"}, 403)
@@ -645,11 +682,31 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):       # noqa: N802
         raw = urllib.parse.urlparse(self.path).path
         # 路径可能带前缀；解析前缀要读设置，读取请求体也可能等待。
+        # 停止目标必须在任何可能重读设置的鉴权/前缀解析前捕获，避免请求期间
+        # 切换实例后把新的进程误当成原请求目标。
         stop_target = eng.manager.stop_target() if raw.endswith(_STOP_PATH) else None
         path, self._prefix = self._resolve_path(raw)
         if path is None:
             self.send_error(404, "not found")
             return
+        if path.startswith("/api/") and path not in ("/api/login", "/api/logout"):
+            # POST 未授权时必须在读取请求体前结束连接，避免把遗留 body 当成下一条请求。
+            if not self._require_auth(code=403):
+                self.close_connection = True
+                return
+        if workbench_api.matches(path):
+            return workbench_api.handle(self, path, post=True)
+        if path in ("/api/engine/start", "/api/engine/restart") and workbench_api.local_json(self, path):
+            body = workbench_api.read_object(self, limit=256 * 1024)  # 启动请求还可能包含转义后的长模型路径
+            if body is not None:
+                return self._post(path, body, local_start=True)
+            return
+        if path.startswith(("/api/model-idle/", "/api/model-presets/")):
+            length = self.headers.get("Content-Length", "")
+            if not re.fullmatch("[0-9]{1,6}", length) or int(length) > 96 * 1024:
+                self.close_connection = True
+                return self._err("请求内容无效", 413)
+            return model_tools.handle(self, path, machine_info, self._body())
         body = self._body()
         if path == _STOP_PATH:
             return self._post(path, body, stop_target=stop_target)
@@ -658,7 +715,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._post(path, body)
         return self._post(path, body)
 
-    def _post(self, path: str, body: dict, *, stop_target: eng.StopTarget | None = None):
+    def _post(self, path: str, body: dict, *, stop_target: eng.StopTarget | None = None, local_start=False):
         if path.startswith("/api/planning/"):
             return planning.handle_post(self, path, body)
         if path == _STOP_PATH and stop_target is None:
@@ -667,8 +724,23 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/fix/run":
             target = str(body.get("target") or "").strip()
-            ok, message = fixers.start(target, settings)
-            self._json({"ok": ok, "message": message, "error": "" if ok else message},
+            if target not in ("runtime", "cuda", "cublas", "python"):
+                return self._err("未知的修复项")
+            if not activity.local_view(self):
+                return self._err("请在本机启动器中准备运行环境", 403)
+            with eng.manager.lifecycle, cfg.LOCK:
+                folder = cfg.resolve_engine_dir(cfg.load()).resolve()
+                if (folder != cfg.resolve_engine_dir(settings).resolve() or
+                        (target == "runtime" and str(folder) != body.get("engine_dir"))):
+                    return self._err("当前引擎已改变，请刷新后再准备运行环境", 409)
+                if engm.installing():
+                    return self._err("正在安装引擎，请稍后重试", 409)
+                if eng.manager.running():
+                    return self._err("当前引擎正在运行，请先停止再准备环境", 409)
+                settings = dict(settings, engine_dir=str(folder))
+                job = str(time.monotonic_ns())
+                ok, message = fixers.start(target, settings, job=job)
+            self._json({"ok": ok, "job": job, "message": message, "error": "" if ok else message},
                        200 if ok else 409)
             return
 
@@ -763,10 +835,11 @@ class Handler(BaseHTTPRequestHandler):
             token = str(body.get("token") or "").strip()
             if enabled and not token:
                 token = secrets.token_hex(4)
-            merged = dict(settings)
-            merged["web_lan"] = enabled
-            merged["web_token"] = token
-            merged = cfg.save(merged)
+            with cfg.LOCK:
+                stored = _stored_settings(settings)
+                stored["web_lan"] = enabled
+                stored["web_token"] = token
+                merged = _write_incremental_settings(stored, stored)
             notes = []
             port = _SERVER.server_address[1] if _SERVER else int(merged.get("ui_port") or 8799)
             if enabled:
@@ -856,20 +929,13 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/engines/remove":
             target = str(body.get("path") or "").strip()
             delete_files = bool(body.get("delete_files"))
-            active = ""
-            if (settings or {}).get("engine_dir"):
-                try:
-                    active = str(cfg.resolve_engine_dir(settings))
-                except OSError:
-                    active = ""
-            if target and active and Path(target).exists() \
-                    and Path(target).resolve() == Path(active).resolve():
-                self._json({"ok": False, "error": "这是当前引擎，先切到别的版本再删除"}, 400)
-                return
-            if eng.manager.running():
-                self._json({"ok": False, "error": "引擎正在运行，请先停止"}, 409)
-                return
-            ok, message = engm.remove(settings, target, delete_files)
+            with eng.manager.lifecycle, cfg.LOCK:
+                settings = cfg.load()
+                if not target or Path(target).resolve() == cfg.resolve_engine_dir(settings).resolve():
+                    return self._err("这是当前引擎，先切到别的版本再删除")
+                if eng.manager.running():
+                    return self._err("引擎正在运行，请先停止", 409)
+                ok, message = engm.remove(settings, target, delete_files)
             self._json({"ok": ok, "message": message, "error": "" if ok else message,
                         "engines": engm.scan(settings)}, 200 if ok else 400)
             return
@@ -884,7 +950,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/engines/download":
             version = str(body.get("version") or "").strip()
-            ok, message = engm.start_download(settings, version)
+            ok, message = engm.start_download(settings, version, prepare_runtime=activity.local_view(self))
             self._json({"ok": ok, "message": message, "error": "" if ok else message},
                        200 if ok else 409)
             return
@@ -915,10 +981,12 @@ class Handler(BaseHTTPRequestHandler):
                 profiles.panel_options(profiles.select(settings, target), ui_port)
             except ValueError as exc:
                 return self._err(str(exc))
-            ok, message = eng.manager.start(settings, target, restart=path.endswith("/restart"),
-                                            confirmed_revision=body.get("confirmed_revision"),
-                                            instance=body.get("instance"))
+            ok, message = workbench_api.auto_open.start(
+                eng.manager, settings, target, local=local_start, quitting=QUIT, restart=path.endswith("/restart"),
+                confirmed_revision=body.get("confirmed_revision"), instance=body.get("instance"))
             self._json({"ok": ok, "message": message,
+                        "prepare_runtime": not ok and ("准备运行环境" in message or
+                            engine_runtime.status(cfg.resolve_engine_dir(settings)) == "incomplete"),
                         "error": "" if ok else message}, 200 if ok else 400)
             return
 
@@ -927,6 +995,7 @@ class Handler(BaseHTTPRequestHandler):
             if "instance" in body and (not body["instance"] or body["instance"] != stop_target.instance):
                 result = eng.STOP_CONFLICT
             else:
+                workbench_api.auto_open.cancel(stop_target)
                 result = eng.manager.stop(settings, target=stop_target)
             ok, message = result
             code = 409 if result == eng.STOP_CONFLICT else (200 if ok else 400)
@@ -1022,49 +1091,55 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/settings":
-            incoming = body.get("settings") or {}
-            if not isinstance(incoming, dict):
-                return self._err("设置格式错误")
-            if "profile_for" in body and body["profile_for"] != settings.get("last_model"):
-                return self._err("所选模型已改变，请刷新后再保存", 409)
-            if "profile_revision" in body and settings.get("last_model"):
-                current = public_settings(settings)["profile_review"]
-                if body["profile_revision"] != current["revision"]:
-                    return self._err("部署或参数已变化，请刷新页面核对后重新编辑", 409)
-            merged = dict(settings)
-            internal = {"auth_pass", "model_profiles", "deployed_models", "port_manual", "port", "last_model"}
-            merged.update({k: v for k, v in incoming.items()
-                           if k in cfg.DEFAULTS and k not in internal and k not in profiles.FIELDS})
-            try:
-                ui_port = _SERVER.server_address[1] if _SERVER else int(merged["ui_port"])
-                gpus = machine_info()["gpus"] if gpu_policy.FIELDS.intersection(incoming) else None
-                profiles.update(merged, incoming, ui_port, reset=body.get("reset_profile") is True, gpus=gpus)
-            except (ValueError, TypeError) as exc:
-                return self._err(str(exc))
-            new_password = str(body.get("password") or "")
-            if new_password:
-                if not new_password.isascii():
-                    self._json({"ok": False, "error": "密码里混进了全角字符（中文输入法），请切换到英文再输入"}, 400)
-                    return
-                if len(new_password) < 8:
-                    self._json({"ok": False, "error": "密码至少 8 位"}, 400)
-                    return
-                if str(body.get("password_confirm") or "") != new_password:
-                    self._json({"ok": False, "error": "两次输入的密码不一致，未修改"}, 400)
-                    return
-                merged["auth_pass"] = login.hash_password(new_password)
-                login.drop_all_sessions()          # 改密码后旧会话全部失效
-                try:                               # 审计：万一被误改，日志里有时间戳和来源
-                    _audit = cfg.DATA_DIR / "logs" / "launcher.log"
-                    _audit.parent.mkdir(parents=True, exist_ok=True)
-                    with _audit.open("a", encoding="utf-8") as fh:
-                        fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} 登录密码被修改"
-                                 f"（来源 {self.client_address[0]}，本机={not self._remote()}）\n")
-                except Exception:                  # noqa: BLE001
-                    pass
-            if merged.get("lan") and not (merged.get("api_key") or "").strip():
-                merged["api_key"] = os.urandom(12).hex()
-            merged = cfg.save(merged)
+            with cfg.LOCK:
+                stored = _stored_settings(settings)
+                settings = _settings_view(stored)
+                incoming = body.get("settings") or {}
+                if not isinstance(incoming, dict):
+                    return self._err("设置格式错误")
+                if "profile_for" in body and body["profile_for"] != settings.get("last_model"):
+                    return self._err("所选模型已改变，请刷新后再保存", 409)
+                if "profile_revision" in body and settings.get("last_model"):
+                    current = public_settings(settings)["profile_review"]
+                    if body["profile_revision"] != current["revision"]:
+                        return self._err("部署或参数已变化，请刷新页面核对后重新编辑", 409)
+                merged = dict(settings)
+                internal = {"auth_pass", "model_profiles", "deployed_models", "port_manual", "port", "last_model"}
+                merged.update({k: v for k, v in incoming.items()
+                               if k in cfg.DEFAULTS and k not in internal and k not in profiles.FIELDS})
+                try:
+                    ui_port = _SERVER.server_address[1] if _SERVER else int(merged["ui_port"])
+                    gpus = machine_info()["gpus"] if gpu_policy.FIELDS.intersection(incoming) else None
+                    profiles.update(merged, incoming, ui_port, reset=body.get("reset_profile") is True, gpus=gpus)
+                except (ValueError, TypeError) as exc:
+                    return self._err(str(exc))
+                new_password = str(body.get("password") or "")
+                if new_password:
+                    if not new_password.isascii():
+                        self._json({"ok": False, "error": "密码里混进了全角字符（中文输入法），请切换到英文再输入"}, 400)
+                        return
+                    if len(new_password) < 8:
+                        self._json({"ok": False, "error": "密码至少 8 位"}, 400)
+                        return
+                    if str(body.get("password_confirm") or "") != new_password:
+                        self._json({"ok": False, "error": "两次输入的密码不一致，未修改"}, 400)
+                        return
+                    merged["auth_pass"] = login.hash_password(new_password)
+                    login.drop_all_sessions()          # 改密码后旧会话全部失效
+                    try:                               # 审计：万一被误改，日志里有时间戳和来源
+                        _audit = cfg.DATA_DIR / "logs" / "launcher.log"
+                        _audit.parent.mkdir(parents=True, exist_ok=True)
+                        with _audit.open("a", encoding="utf-8") as fh:
+                            fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} 登录密码被修改"
+                                     f"（来源 {self.client_address[0]}，本机={not self._remote()}）\n")
+                    except Exception:                  # noqa: BLE001
+                        pass
+                if merged.get("lan") and not (merged.get("api_key") or "").strip():
+                    merged["api_key"] = os.urandom(12).hex()
+                # 保留既有保存钩子的调用语义；最终文件仍由下面的增量写入恢复
+                # 原始扩展字段，并且两次写入都在同一把设置锁内完成。
+                merged = cfg.save(merged)
+                merged = _write_incremental_settings(stored, merged)
             if "autostart" in incoming or "autostart_hidden" in incoming:
                 ok, note = autostart.apply(merged)
             else:
@@ -1074,8 +1149,10 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/settings/key":
-            settings["api_key"] = os.urandom(12).hex()
-            settings = cfg.save(settings)
+            with cfg.LOCK:
+                stored = _stored_settings(settings)
+                stored["api_key"] = os.urandom(12).hex()
+                settings = _write_incremental_settings(stored, stored)
             self._json({"ok": True, "settings": public_settings(settings), "message": "已生成新的 API Key"})
             return
 
@@ -1101,6 +1178,9 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/shutdown":
+            if self._remote():
+                return self._err("仅本机可以关闭启动器", 403)
+            workbench_api.auto_open.cancel(closing=True)
             self._json({"ok": True})
             threading.Thread(target=lambda: (time.sleep(0.3), os._exit(0)), daemon=True).start()
             return
@@ -1111,6 +1191,7 @@ class Handler(BaseHTTPRequestHandler):
             if self._remote():
                 self._json({"ok": False, "error": "仅本机可以退出启动器"}, 403)
                 return
+            workbench_api.auto_open.cancel(closing=True)
             self._json({"ok": True})
             threading.Thread(target=lambda: (time.sleep(0.25), QUIT.set()), daemon=True).start()
             return

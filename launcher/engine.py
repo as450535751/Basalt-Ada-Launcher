@@ -19,8 +19,8 @@ from typing import NamedTuple
 
 from . import settings as cfg
 from .privacy import console_line
-from . import gpu_policy, launch_config, listeners, profiles, pyenv, service
-from .timings import request_timings
+from . import engine_runtime, gpu_policy, launch_config, listeners, model_presets, profiles, pyenv, service
+from .timings import count, request_timings
 
 IS_WINDOWS = os.name == "nt"
 CREATE_NO_WINDOW = 0x08000000 if IS_WINDOWS else 0
@@ -50,11 +50,31 @@ class _LocalOnly(urllib.request.HTTPRedirectHandler):
 
 
 _local_http = urllib.request.build_opener(urllib.request.ProxyHandler({}), _LocalOnly)
+_CHAT, _MESSAGES, _RESPONSES = _DIALECTS = ("/v1/chat/completions", "/v1/messages", "/v1/responses")
+_CHAT_LIMIT = 16 << 20
+_BAD_REPLY = "引擎未返回有效的对话内容，请检查服务状态和接口版本"
 
 
-def http_json(url: str, key: str = "", timeout: float = 2.0, payload=None, timeout_post: float = 120.0):
+class _ChatTargetChanged(ValueError):
+    def __init__(self):
+        super().__init__("服务实例已变化，请确认当前地址后重试")
+
+
+def http_json(url: str, key: str = "", timeout: float = 2.0, payload=None, timeout_post: float = 120.0,
+              *, chat=None):
     data = None
     headers = {"Accept": "application/json"}
+    if chat is not None:
+        # 最后在发送边界校验来源，包括未显式指定实例的本机自测。服务声明不能提供 URL。
+        path = urllib.parse.urlsplit(url).path
+        if (not chat["instance_verified"] or not (chat["owned"] or chat["external"] and chat["listener_pid"])
+                or path not in _DIALECTS or url != listeners.url(chat["port"]) + path):
+            raise _ChatTargetChanged
+        if path == _MESSAGES:
+            headers["anthropic-version"] = "2023-06-01"
+        if payload.get("stream"):
+            headers["Accept"] = "text/event-stream"
+        deadline = time.monotonic() + timeout_post
     if payload is not None:
         data = json.dumps(payload).encode("utf-8")
         headers["Content-Type"] = "application/json"
@@ -63,8 +83,270 @@ def http_json(url: str, key: str = "", timeout: float = 2.0, payload=None, timeo
         headers["x-api-key"] = key
     req = urllib.request.Request(url, data=data, headers=headers)
     with _local_http.open(req, timeout=timeout if payload is None else timeout_post) as resp:
+        if chat is not None:
+            if resp.status != 200:
+                raise ValueError(_BAD_REPLY)
+            if resp.headers.get_content_type() == "text/event-stream":
+                return _chat_stream(path, _events(resp, deadline))
+            raw = resp.read(_CHAT_LIMIT + 1)
+            if time.monotonic() > deadline:
+                raise TimeoutError("对话请求超时")
+            if len(raw) > _CHAT_LIMIT:
+                raise ValueError(_BAD_REPLY)
+            return json.loads(raw)
         raw = resp.read(4 * 1024 * 1024) if payload is None else resp.read()
         return json.loads(raw.decode("utf-8", "replace"))
+
+
+def _chat_payload(path, model, payload):
+    """对话页只提交文本历史；不要把工具结果或思考片段改写成用户正文。"""
+    messages = payload.get("messages")
+    if not isinstance(messages, list) or not messages:
+        raise ValueError("没有对话内容")
+    system, turns = [], []
+    for msg in messages:
+        if not isinstance(msg, dict) or not isinstance(msg.get("content"), str) or not msg["content"].strip():
+            raise ValueError("对话消息必须包含文本")
+        role = msg.get("role")
+        if role in ("system", "developer") and not turns:
+            system.append(msg["content"])
+        elif role in ("user", "assistant"):
+            turns.append({"role": role, "content": msg["content"]})
+        else:
+            raise ValueError("不支持的对话角色或系统消息位置")
+    if not turns or turns[0]["role"] != "user":
+        raise ValueError("缺少用户消息")
+    limit, temp, top_p = payload.get("max_tokens", 2048), payload.get("temperature", 1), payload.get("top_p", 1)
+    effort = payload.get("reasoning_effort", "")
+    if (type(limit) is not int or limit <= 0 or type(temp) not in (int, float) or not 0 <= temp <= 2
+            or type(top_p) not in (int, float) or not 0 <= top_p <= 1
+            or type(payload.get("stream", False)) is not bool or not isinstance(effort, str)
+            or (effort and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,23}", effort))):
+        raise ValueError("对话生成参数无效")
+    if path == _CHAT:
+        body = dict(payload, model=model)
+        if body.get("stream"):
+            body.setdefault("stream_options", {"include_usage": True})
+        return body
+    body = {k: payload[k] for k in ("temperature", "stream", "top_p") if k in payload}
+    body["model"] = model
+    if path == _MESSAGES:
+        body.update(messages=turns, max_tokens=limit)
+        if system:
+            body["system"] = "\n\n".join(system)
+        if effort in ("none", "off"):
+            body["thinking"] = {"type": "disabled"}
+        elif effort:
+            body.update(thinking={"type": "adaptive"}, output_config={"effort": effort})
+    else:
+        body.update(input=turns, max_output_tokens=limit)
+        if system:
+            body["instructions"] = "\n\n".join(system)
+        if effort:
+            body["reasoning"] = {"effort": "none" if effort == "off" else effort}
+    return body
+
+
+def _chat_usage(path, raw):
+    # Messages 的 input_tokens 不含缓存读写；Responses 的 input_tokens 已含复用部分。
+    usage = {}
+    for key in ("prompt_tokens", "completion_tokens", "total_tokens", "input_tokens", "output_tokens",
+                "cache_creation_input_tokens", "cache_read_input_tokens"):
+        if (value := count(raw.get(key))) is not None:
+            usage[key] = value
+    if "input_tokens" in usage:
+        total = usage["input_tokens"]
+        if path == _MESSAGES:
+            total += usage.get("cache_creation_input_tokens", 0) + usage.get("cache_read_input_tokens", 0)
+        usage.setdefault("prompt_tokens", total)
+    if "output_tokens" in usage:
+        usage.setdefault("completion_tokens", usage["output_tokens"])
+    if "prompt_tokens" in usage and "completion_tokens" in usage:
+        usage.setdefault("total_tokens", usage["prompt_tokens"] + usage["completion_tokens"])
+    for key, alt in (("prompt_tokens_details", "input_tokens_details"),
+                     ("completion_tokens_details", "output_tokens_details")):
+        details = raw.get(key, raw.get(alt))
+        if isinstance(details, dict):
+            usage[key] = {k: n for k, v in details.items() if (n := count(v)) is not None}
+    if "cache_read_input_tokens" in usage:
+        usage.setdefault("prompt_tokens_details", {})["cached_tokens"] = usage["cache_read_input_tokens"]
+    return usage
+
+
+class _ChatReply:
+    """聚合同一条响应的正文、思考和计时，供对话与自测共用。"""
+    def __init__(self):
+        self.text, self.thinking = [], []
+        self.usage, self.meta = {}, {}
+        self.finish = ""
+
+    def update(self, data):
+        if (not isinstance(data, dict) or data.get("error") is not None or data.get("type") == "error"
+                or data.get("status") in ("failed", "cancelled", "error")
+                or data.get("role") not in (None, "assistant")):
+            raise ValueError(_BAD_REPLY)
+        if isinstance(data.get("usage"), dict):
+            self.usage.update(data["usage"])
+        for key in ("model", "id", "request_id", "timings", "first_token_s", "first_token_ms", "ttft_s", "ttft_ms"):
+            if key in data:
+                self.meta[key] = data[key]
+
+    def part(self, part):
+        if not isinstance(part, dict):
+            raise ValueError(_BAD_REPLY)
+        kind = part.get("type")
+        if kind in ("text", "text_delta", "output_text"):
+            self.text.append(part["text"])
+        elif kind in ("thinking", "thinking_delta"):
+            self.thinking.append(part["thinking"])
+        elif kind in ("summary_text", "reasoning_text"):
+            self.thinking.append(part["text"])
+
+    def choice(self, data, *, stream=False):
+        choices = data.get("choices", [])
+        if not isinstance(choices, list) or not (stream or choices):
+            raise ValueError(_BAD_REPLY)
+        for choice in choices:
+            if choice.get("index", 0) != 0:
+                continue
+            msg = (choice.get("delta") or {}) if stream else choice["message"]
+            if msg.get("role") not in (None, "assistant") or msg.get("type") not in (None, "message"):
+                raise ValueError(_BAD_REPLY)
+            content = msg.get("content")
+            if isinstance(content, list):
+                for part in content:
+                    self.part(part)
+            elif content is not None:
+                self.text.append(content)
+            reasoning = msg.get("reasoning_content") or msg.get("reasoning")
+            if reasoning:
+                self.thinking.append(reasoning)
+            self.finish = choice.get("finish_reason") or self.finish
+            break
+
+    def message(self, data):
+        if (data.get("type") not in (None, "message") or data.get("role") not in (None, "assistant")
+                or not isinstance(data.get("content"), list)):
+            raise ValueError(_BAD_REPLY)
+        for part in data["content"]:
+            self.part(part)
+        self.finish = data.get("stop_reason")
+
+    def response(self, data):
+        # completed 可附完整快照；每个字段只取快照或流增量中的一份。
+        if data.get("status") not in (None, "completed", "incomplete"):
+            raise ValueError(_BAD_REPLY)
+        snapshot = _ChatReply()
+        for item in data.get("output", []):
+            if item.get("type") == "message" and item.get("role") in (None, "assistant"):
+                snapshot.message(item)
+            elif item.get("type") == "reasoning":
+                for part in item.get("summary") or item.get("content") or []:
+                    if part.get("type") in ("summary_text", "reasoning_text"):
+                        snapshot.part(part)
+        if not snapshot.text and isinstance(data.get("output_text"), str):
+            snapshot.text.append(data["output_text"])
+        self.text = snapshot.text or self.text
+        self.thinking = snapshot.thinking or self.thinking
+        if data.get("status") == "incomplete":
+            self.finish = (data.get("incomplete_details") or {}).get("reason", "length")
+        else:
+            self.finish = "stop"
+
+    def result(self, path):
+        if (not self.text and not self.thinking) or (self.finish is not None and not isinstance(self.finish, str)):
+            raise ValueError(_BAD_REPLY)
+        message = {"role": "assistant", "content": "".join(self.text)}
+        if self.thinking:
+            message["reasoning_content"] = "".join(self.thinking)
+        finish = {"end_turn": "stop", "stop_sequence": "stop", "max_tokens": "length",
+                  "max_output_tokens": "length", "tool_use": "tool_calls"}.get(self.finish, self.finish)
+        choice = {"message": message, "finish_reason": finish or ""}
+        return dict(self.meta, choices=[choice], usage=_chat_usage(path, self.usage))
+
+
+def _events(resp, deadline):
+    """UTF-8 SSE：忽略心跳和注释，按空行分隔事件，支持多行 data。"""
+    remaining = _CHAT_LIMIT
+    name, lines = "", []
+    while True:
+        raw = resp.readline(remaining + 1)
+        if time.monotonic() > deadline:
+            raise TimeoutError("对话请求超时")
+        remaining -= len(raw)
+        if remaining < 0:
+            raise ValueError(_BAD_REPLY)
+        line = raw.decode("utf-8").rstrip("\r\n")
+        if not line:
+            if lines:
+                yield name, "\n".join(lines)
+            if not raw:
+                return
+            name, lines = "", []
+            continue
+        field, _, value = line.partition(":")
+        if field == "event":
+            name = value.strip()
+        elif field == "data":
+            lines.append(value.removeprefix(" "))
+
+
+def _chat_stream(path, events):
+    reply = _ChatReply()
+    for name, raw in events:
+        if name == "error":
+            raise ValueError(_BAD_REPLY)
+        if raw.strip() == "[DONE]":
+            break
+        data = json.loads(raw)
+        reply.update(data)
+        kind = data.get("type") or name
+        if kind in ("error", "response.failed", "response.cancelled"):
+            raise ValueError(_BAD_REPLY)
+        if path == _CHAT:
+            reply.choice(data, stream=True)
+        elif path == _MESSAGES:
+            if kind == "message_start":
+                message = data["message"]
+                reply.update(message)
+                if message.get("content"):
+                    reply.message(message)
+            elif kind == "content_block_start":
+                reply.part(data["content_block"])
+            elif kind == "content_block_delta":
+                reply.part(data["delta"])
+            elif kind == "message_delta":
+                reply.finish = data["delta"].get("stop_reason")
+            elif kind == "message_stop":
+                break
+        elif kind == "response.output_text.delta":
+            reply.text.append(data["delta"])
+        elif kind in ("response.reasoning_summary_text.delta", "response.reasoning_text.delta"):
+            reply.thinking.append(data["delta"])
+        elif kind in ("response.completed", "response.incomplete"):
+            response = data["response"]
+            reply.update(response)
+            if kind == "response.incomplete" and not response.get("status"):
+                response = dict(response, status="incomplete")
+            reply.response(response)
+            break
+    else:
+        raise ValueError(_BAD_REPLY)  # 连接中断不能把半条回答写入历史。
+    return reply
+
+
+def _chat_result(path, data):
+    if isinstance(data, _ChatReply):
+        return data.result(path)
+    reply = _ChatReply()
+    reply.update(data)
+    if path == _CHAT:
+        reply.choice(data)
+    elif path == _MESSAGES:
+        reply.message(data)
+    else:
+        reply.response(data)
+    return reply.result(path)
 
 
 def port_free(port: int, host: str = "127.0.0.1") -> bool:
@@ -96,6 +378,8 @@ class EngineManager:
         self.model_name = ""
         self.port = 0
         self.active_config = None
+        self.launch_snapshot = None
+        self.native_idle = False
         self._run_file = None
         self.host = "127.0.0.1"
         self.api_key = ""
@@ -201,7 +485,8 @@ class EngineManager:
         # 只带 serve 的可执行文件、配置路径和 Python，不传附加选项或认证信息。
         command = [args[0], "config", "check", args[3], "--json", "--python", args[5]]
         try:
-            result = subprocess.run(command, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True,
+            result = subprocess.run(command, cwd=cwd, env=engine_runtime.child_env(Path(cwd)),
+                                    stdin=subprocess.DEVNULL, capture_output=True,
                                     timeout=30, encoding="utf-8", errors="replace", creationflags=CREATE_NO_WINDOW)
         except subprocess.TimeoutExpired:
             return "config check 超时，取消启动"
@@ -296,6 +581,9 @@ class EngineManager:
             config_path.write_bytes(content)
             args = self.command(settings, config_path)
             cwd = str(cfg.resolve_engine_dir(settings))
+            error = engine_runtime.doctor(Path(cwd), args[5])
+            if error:
+                return False, error
             error = self._check_config(args, cwd)
             if error:
                 return False, error
@@ -342,6 +630,13 @@ class EngineManager:
             self.error = ""
             self.model_path = str(model)
             self.active_config = payload
+            self.native_idle = any(arg.partition('=')[0].replace('_', '-') in ('--idle-sleep', '--idle-unload')
+                                   for arg in args[6:])
+            try:
+                self.launch_snapshot = model_presets.capture(settings)
+            except (ValueError, KeyError, TypeError):
+                # Legacy launch data can still run when it cannot form a portable preset.
+                self.launch_snapshot = None
             self._run_file = config_path
             self.model_name = payload["models"][0]["alias"]
             self.port = port
@@ -358,6 +653,7 @@ class EngineManager:
             self.proc = subprocess.Popen(
                 args,
                 cwd=cwd,
+                env=engine_runtime.child_env(Path(cwd)),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL,
@@ -436,6 +732,8 @@ class EngineManager:
         self.port = 0
         self.model_name = self.model_path = self.api_key = ""
         self.active_config = None
+        self.launch_snapshot = None
+        self.native_idle = False
         self._discard(self._run_file)
         self._run_file = None
         self.started_at = 0.0
@@ -674,12 +972,27 @@ class EngineManager:
         if not state["online"]:
             raise ValueError(state["error"] or "所选 API 端口没有就绪的 Basalt 服务")
         key = self.api_key if state["owned"] else str(settings.get("api_key") or "")
-        return f"http://127.0.0.1:{state['port']}", key, state
+        return listeners.url(state["port"]), key, state
 
-    def chat(self, settings: dict, payload: dict, timeout: float, expected="", instance="", *, allow_load=False):
-        base, key, state = self.endpoint(settings, fresh=True, target=expected, target_instance=instance)
+    def _check_chat_target(self, settings, state, key, instance):
         if instance and (state["instance"] != instance or not state["instance_verified"]):
-            raise ValueError("服务实例已变化，请确认当前地址后重试")
+            raise _ChatTargetChanged
+        if state["listener_pid"]:
+            listener = listeners.lookup(state["port"])
+            if (not listener or listener.port != state["port"] or listener.pid != state["listener_pid"]
+                    or state["external"] and listener.instance != state["instance"]):
+                raise _ChatTargetChanged
+        if state["owned"]:
+            with self.lock:
+                if (not self.running() or self._instance != state["instance"] or self.phase == "stopping"
+                        or self.port != state["port"] or self.api_key != key):
+                    raise _ChatTargetChanged
+        elif (self.running() or state["port"] != int(settings.get("port") or cfg.DEFAULTS["port"])
+              or key != str(settings.get("api_key") or "")):
+            raise _ChatTargetChanged
+
+    @staticmethod
+    def _chat_model(state, expected, allow_load, payload):
         if state.get("external_sleep") or state.get("paused"):
             raise ValueError("服务已显式休眠或暂停，请在原服务中恢复")
         model = state.get("request_model")
@@ -692,21 +1005,53 @@ class EngineManager:
         efforts = state["capabilities"]["efforts"]
         if efforts is not None and "reasoning_effort" in payload and payload["reasoning_effort"] not in efforts:
             raise ValueError("所选模型不支持此思考档位，请刷新后重试")
-        if state["external"] and state["listener_pid"]:
-            listener = listeners.lookup(state["port"])
-            if not listener or listener.instance != state["instance"]:
-                raise ValueError("服务实例已变化，请确认当前地址后重试")
-        if state["owned"]:
-            with self.lock:
-                if not self.running() or self._instance != state["instance"] or self.phase == "stopping":
-                    raise ValueError("服务实例已变化，请确认当前地址后重试")
-        try:
-            return http_json(base + "/v1/chat/completions", key, timeout_post=timeout,
-                             payload=dict(payload, model=model))
-        except urllib.error.HTTPError as exc:
-            if exc.code == 503 and _vram_shortage(exc.read(65536)):
-                raise ValueError(VRAM_HINT) from exc
-            raise
+        return model
+
+    def chat(self, settings: dict, payload: dict, timeout: float, expected="", instance="", *, allow_load=False):
+        if (not isinstance(payload, dict) or type(timeout) not in (int, float)
+                or not 0 < timeout <= threading.TIMEOUT_MAX):
+            raise ValueError("对话请求参数无效")
+        base, key, state = self.endpoint(settings, fresh=True, target=expected, target_instance=instance)
+        self._check_chat_target(settings, state, key, instance)
+        model = self._chat_model(state, expected, allow_load, payload)
+        instance = state["instance"]
+        declared = (state.get("live") or {}).get("dialects")
+        # 只调整固定路径的优先级；旧服务未声明时保持 Chat Completions 优先。
+        paths = sorted(_DIALECTS, key=lambda path: path not in declared) if isinstance(declared, list) else _DIALECTS
+        deadline = time.monotonic() + timeout
+        for index, path in enumerate(paths):
+            if index:
+                # 404/405 后可能已换进程、暂停或卸载。复查原目标，不随服务默认模型变化。
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("对话请求超时")
+                self._check_chat_target(settings, state, key, instance)
+                origin, access, current = self.endpoint(settings, fresh=True, target=model, target_instance=instance)
+                if (origin != base or access != key or current["owned"] != state["owned"]
+                        or current["listener_pid"] != state["listener_pid"]):
+                    raise _ChatTargetChanged
+                self._check_chat_target(settings, current, key, instance)
+                self._chat_model(current, model, allow_load, payload)
+                state = current
+            body = _chat_payload(path, model, payload)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("对话请求超时")
+            try:
+                data = http_json(base + path, key, timeout_post=remaining, payload=body, chat=state)
+                return _chat_result(path, data)
+            except urllib.error.HTTPError as exc:
+                with exc:
+                    if exc.code in (404, 405) and index + 1 < len(paths):
+                        continue
+                    if exc.code == 503 and _vram_shortage(exc.read(65536)):
+                        raise ValueError(VRAM_HINT) from None
+                    # 保留上层鉴权等分支所需的状态码，不透传服务端原因、头或响应体。
+                    reason = http.client.responses.get(exc.code, "HTTP error")
+                    raise urllib.error.HTTPError(base + path, exc.code, reason, {}, None) from None
+            except _ChatTargetChanged:
+                raise
+            except (ValueError, KeyError, TypeError, AttributeError, RecursionError, http.client.HTTPException):
+                raise ValueError(_BAD_REPLY) from None
 
     def test_request(self, settings: dict, prompt: str = "只回复两个字：正常", max_tokens: int = 96,
                      *, expected="", instance="", allow_load=False) -> dict:

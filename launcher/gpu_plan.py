@@ -9,7 +9,7 @@ import subprocess
 import threading
 from pathlib import Path
 
-from . import privacy
+from . import engine_runtime, privacy
 
 MIB = 1 << 20
 TIMEOUT = 30
@@ -150,7 +150,8 @@ def _stop_tree(proc):
 
 def _execute(args: list[str], folder: Path, timeout: float) -> tuple[int, bytes, bytes]:
     """Bound the time and the buffered output, including on malformed responses."""
-    proc = subprocess.Popen(args, cwd=str(folder), stdin=subprocess.DEVNULL, shell=False,
+    proc = subprocess.Popen(args, cwd=str(folder), env=engine_runtime.child_env(folder),
+                            stdin=subprocess.DEVNULL, shell=False,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                             start_new_session=os.name != "nt")
@@ -246,6 +247,8 @@ def run(folder: Path, python: Path, selected: str, payload: dict, physical: int,
     if not _busy.acquire(blocking=False):
         return unknown("另一项预检仍在运行，请稍后重试。", status="busy")
     try:
+        if engine_runtime.busy(folder):
+            return unknown("正在准备引擎运行环境，完成后请重试。", status="busy")
         if not supported(folder):
             return unknown("无法确认此引擎支持 serve --gpu-plan。")
         if not Path(selected).is_file() or not python.is_file():

@@ -22,6 +22,14 @@ window.createRequestMonitor = function (api) {
     unreadable: "请求体无法解析或缺少消息，历史调用和回传不可判定。",
     partial: "仅显示部分历史，其他历史调用和回传不可判定。"
   };
+  const textNotes = {
+    protected: "启动器已隐藏可能含敏感信息的正文。",
+    placeholder: "上游记录中只有隐藏占位符。",
+    shortened: "预览已截短，字符数按原文计算。",
+    pending: "请求尚未结束，完成后显示正文。",
+    truncated: "引擎记录已截断，未显示不完整的正文。",
+    empty: "没有可显示的正文。"
+  };
   const fieldLabels = { input: "请求体", output: "回答", reasoning: "思考", response: "响应体", tools: "工具清单", tool_calls: "本次调用" };
   const timingLabels = {
     prompt_ms: "预填充耗时", prompt_n: "新处理的提示 token", prompt_per_second: "预填充速度",
@@ -98,15 +106,43 @@ window.createRequestMonitor = function (api) {
     if (focus) list.querySelector(`[data-rid="${focus}"]`)?.focus({ preventScroll: true });
   }
 
-  function block(label, text, cls = "") {
+  function block(label, text, cls = "", parent = $("body")) {
     const section = node("div", "act-block " + cls);
-    section.append(node("strong", "", label), node("div", "", text));
-    $("body").append(section);
+    const body = node("div", "", text);
+    section.append(node("strong", "", label), body);
+    parent.append(section);
+    return body;
   }
 
-  function rawBlock(label, text, cls = "") {
-    const section = node("div", "act-block act-raw " + cls);
-    section.append(node("strong", "", label), node("pre", "act-raw-text", text || "没有可显示的完整 JSON。"));
+  // Only interface labels and explanations participate in launcher translation.
+  function literal(tag, cls, text) {
+    const value = node(tag, cls, text);
+    value.translate = false;
+    return value;
+  }
+
+  function textBlock(label, text, status, cls, parent) {
+    const body = block(label, null, cls, parent);
+    if (text && status !== "protected") body.append(literal("div", "act-text", text));
+    if (textNotes[status]) body.append(node("div", "hint act-note", textNotes[status]));
+  }
+
+  function turns(items, parent) {
+    for (const t of items) textBlock(`${t.role} · ${t.chars} 字符`, t.text, t.status, "act-turn", parent);
+  }
+
+  function rawBlock(label, text) {
+    if (!text) return block(label, "没有可显示的完整 JSON。");
+    const section = node("details", "act-block act-raw");
+    const title = node("summary", "", label);
+    title.append(node("span", "hint", "可能含敏感信息"));
+    // Keep raw payloads out of search and copy until explicitly opened.
+    section.append(title);
+    section.ontoggle = () => {
+      const existing = section.querySelector("pre");
+      if (!section.open) existing?.remove();
+      else if (section.isConnected && !existing) section.append(literal("pre", "act-raw-text", text));
+    };
     $("body").append(section);
   }
 
@@ -134,11 +170,11 @@ window.createRequestMonitor = function (api) {
     if (d.shortened) clipped.push("历史条目");
     if (clipped.length) block("部分记录已截断", clipped.join("、"));
     if (view === "read") {
-      for (const turn of d.turns) block(`${turn.role} · ${turn.chars} 字符`, turn.text);
+      turns(d.turns);
       if (!d.turns.length) block("请求", "没有可显示的文本。工具调用与结果请查看「工具活动」。");
+      textBlock("回答", d.output, d.output_status, "answer");
       if (d.input_raw) rawBlock("原始请求 JSON", d.input_raw);
       if (d.reasoning_raw) rawBlock("完整思考", d.reasoning_raw);
-      block("回答", d.output || (live(d) ? "完成后显示脱敏文本。" : "引擎未返回可显示的回答文本。"), "answer");
       if (d.response_raw) rawBlock("原始响应 JSON", d.response_raw);
     } else if (view === "tools") {
       const kinds = { history: "请求历史 · 调用意图", result: "请求历史 · 客户端回传", call: "本次响应 · 调用意图", pending: "生成预览 · 尚未完成" };
@@ -161,12 +197,12 @@ window.createRequestMonitor = function (api) {
       block("请求体", d.input_parsed ? `${d.input_size ? d.input_size + " 字符" : "JSON"} · ${d.turns.length} 个可见文本片段 · 工具${toolCount}` :
         (historyNote ? "无可显示的完整请求体。" : "无法解析，省略正文。"));
       block("生成参数", stats(d.request) || "未提供");
-      block("消息预览", d.turns.map(t => `${t.role} · ${t.text}`).join("\n\n") || "无可见消息");
+      turns(d.turns, block("消息预览", d.turns.length ? "" : "无可见消息", "act-preview"));
       rawBlock("原始请求 JSON", d.input_raw);
     } else {
       block(responseModel(d), d.response_parsed ? `响应体 JSON${d.response_size ? " · " + d.response_size + " 字符" : ""}` :
         (live(d) ? "等待完整响应。" : "没有可解析的完整响应体。"));
-      block("输出", d.output || "无可见文本", "answer");
+      textBlock("输出", d.output, d.output_status, "answer");
       rawBlock("原始响应 JSON", d.response_raw);
       if (d.reasoning_raw) rawBlock("完整思考", d.reasoning_raw);
       block("完成时间", time(d.end, true));

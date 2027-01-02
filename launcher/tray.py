@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import ctypes
+from functools import lru_cache
+import json
 import sys
 import threading
 import time
+import weakref
 from ctypes import wintypes
 from pathlib import Path
 
@@ -30,10 +33,13 @@ TPM_TOPALIGN = 0x0000
 TPM_RETURNCMD = 0x0100
 
 NIM_ADD = 0
+NIM_MODIFY = 1
 NIM_DELETE = 2
 NIF_MESSAGE = 1
 NIF_ICON = 2
 NIF_TIP = 4
+NIF_INFO = 16
+_visible_icon = None
 IMAGE_ICON = 1
 LR_LOADFROMFILE = 0x0010
 
@@ -131,6 +137,7 @@ def _setup_prototypes() -> None:
     user32.TrackPopupMenu.restype = ctypes.c_int
     user32.DestroyMenu.argtypes = [wintypes.HMENU]
     user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    user32.MessageBoxW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.UINT]
     user32.GetCursorPos.argtypes = [ctypes.POINTER(_POINT)]
     user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
     user32.ShowWindow.restype = wintypes.BOOL
@@ -141,6 +148,35 @@ def _setup_prototypes() -> None:
 
 
 _setup_prototypes()
+
+
+@lru_cache(maxsize=3)
+def _messages(language):
+    from .settings import WEB_DIR
+    if language in ('zh-TW', 'en', 'ja'):
+        try:
+            data = json.loads((WEB_DIR / 'i18n' / (language + '.json')).read_text('utf-8'))
+            if isinstance(data, dict):
+                return data
+        except (OSError, ValueError):
+            pass
+    return {}
+
+
+def notify_idle(text):
+    """Use a copy: never leave balloon data in the icon restored after Explorer restarts."""
+    tray = _visible_icon() if _visible_icon else None
+    if not tray or not tray._visible or not tray._hwnd:
+        return
+    info = NOTIFYICONDATAW.from_buffer_copy(tray._nid)
+    info.uFlags = NIF_INFO
+    info.dwInfoFlags = 1
+    info.szInfoTitle = 'Basalt Launcher'
+    info.szInfo = _messages(tray._language).get(text, text)[:250]
+    try:
+        shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(info))
+    except OSError:
+        pass
 
 
 class TrayIcon:
@@ -256,12 +292,19 @@ class TrayIcon:
             self._log(f"托盘回调异常：{exc}")
 
     def _show_menu(self, hwnd) -> None:
+        from .model_idle import controller
+        idle = controller.view()
         menu = user32.CreatePopupMenu()
         if not menu:
             return
         open_text = "Open Basalt Launcher" if self._en() else "打开 Basalt 启动器"
         exit_text = "Exit and stop engine" if self._en() else "退出启动器并停止引擎"
         user32.AppendMenuW(menu, MF_STRING, 1, open_text)
+        messages = _messages(self._language)
+        unload = messages.get("释放显存", "释放显存") + "…"
+        user32.AppendMenuW(menu, MF_STRING | (0 if "unload" in idle["actions"] else 1), 3, unload)
+        if idle.get("next"):
+            user32.AppendMenuW(menu, MF_STRING, 4, messages.get("推迟 15 分钟", "推迟 15 分钟"))
         user32.AppendMenuW(menu, MF_STRING, 2, exit_text)
         pt = _POINT()
         user32.GetCursorPos(ctypes.byref(pt))
@@ -274,6 +317,23 @@ class TrayIcon:
             self._call(self._on_open)
         elif cmd == 2:
             self._call(self._on_exit)
+        elif cmd in (3, 4):
+            action = "unload" if cmd == 3 else "defer"
+            if cmd == 3:
+                note = "卸载模型以释放显存？API 保持在线，下一次请求将重新加载。"
+                note = messages.get(note, note)
+                if user32.MessageBoxW(hwnd, note + "\n" + idle["model"], "Basalt Launcher", 0x124) != 6:
+                    return
+
+            def run_action():
+                try:
+                    controller.command(action, {"ticket": idle["ticket"]})
+                    text = "模型已卸载，API 保持在线" if cmd == 3 else "已推迟 15 分钟"
+                except (ValueError, OSError):
+                    text = "操作结果未确认，请核对模型状态"
+                notify_idle(text)
+
+            threading.Thread(target=run_action, name="tray-model-control", daemon=True).start()
 
     def _wndproc(self, hwnd, msg, wparam, lparam):
         try:
@@ -299,10 +359,12 @@ class TrayIcon:
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
     def _notify_add(self) -> bool:
+        global _visible_icon
         if not self._hwnd:
             return False
         if shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(self._nid)):
             self._visible = True
+            _visible_icon = weakref.ref(self)
             return True
         return False
 

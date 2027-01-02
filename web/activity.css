@@ -31,6 +31,12 @@
 .act-block>strong{display:block;font-size:12px;color:var(--muted);margin-bottom:5px}
 .act-block.answer>strong,.act-block.read>strong{color:var(--accent-dark)}
 .act-block .mono{font-size:12px}
+.act-preview .act-turn{border:0;padding:6px 0}
+.act-text{white-space:pre-wrap;overflow-wrap:anywhere;tab-size:4;user-select:text}
+.act-text+.act-note{margin-top:5px}
+.act-raw>summary{color:var(--accent-dark);cursor:pointer;font-size:12px;font-weight:600}
+.act-raw>summary .hint{margin-left:8px;font-weight:400}
+.act-raw[open]>summary{margin-bottom:8px}
 .act-raw-text{margin:0;padding:10px 12px;max-height:420px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;
   background:var(--code-bg);border:1px solid var(--line-soft);border-radius:8px;color:var(--text-2);
   font:12px/1.55 "Cascadia Mono",Consolas,monospace}

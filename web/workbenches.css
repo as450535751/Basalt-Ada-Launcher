@@ -1,0 +1,332 @@
+/* Agent 工作台页面与概览快捷入口（样式限定在新增组件内） */
+.nav-item[data-page="workbenches"][hidden],
+#ov-workbench[hidden],
+#ov-workbench [hidden],
+#page-workbenches [hidden] {
+  display: none !important;
+}
+
+/* 概览快捷卡片 */
+.wb-overview {
+  padding: 15px 18px;
+}
+.wb-ov-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px 18px;
+  flex-wrap: wrap;
+}
+.wb-ov-info {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+.wb-ov-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+.wb-ov-title {
+  font-size: 11px;
+  color: var(--muted);
+  letter-spacing: .5px;
+  text-transform: uppercase;
+  font-weight: 600;
+}
+.wb-ov-name {
+  margin-top: 4px;
+  font-size: 16px;
+  font-weight: 650;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.wb-ov-sub {
+  margin-top: 3px;
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.wb-ov-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+}
+.wb-ov-other {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  max-width: 100%;
+  min-width: 0;
+}
+.wb-ov-select {
+  width: auto;
+  max-width: min(220px, 100%);
+  min-width: 0;
+}
+
+/* 标签 */
+.wb-tags {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.wb-tag {
+  display: inline-flex;
+  align-items: center;
+  font-size: 10.5px;
+  line-height: 1.4;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.wb-tag-default {
+  background: var(--accent-soft);
+  color: var(--accent-dark);
+  border: 1px solid var(--accent-line);
+}
+.wb-tag-source {
+  background: var(--surface-3);
+  color: var(--muted);
+  border: 1px solid var(--line-soft);
+}
+.wb-tag-missing {
+  background: var(--fail-soft);
+  color: var(--fail);
+  border: 1px solid var(--fail-line);
+}
+
+/* 页面内提示横幅 */
+.wb-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  border-radius: 10px;
+  font-size: 12px;
+  line-height: 1.55;
+  margin-bottom: 12px;
+  overflow-wrap: anywhere;
+}
+.wb-banner-err {
+  background: var(--fail-soft);
+  border: 1px solid var(--fail-line);
+  color: var(--fail);
+}
+.wb-banner-info {
+  background: var(--surface-2);
+  border: 1px solid var(--line-soft);
+  color: var(--text-2);
+}
+
+/* 工作台列表 */
+.wb-list-card .card-head {
+  flex-wrap: wrap;
+}
+.wb-head-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.wb-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.wb-item {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px 16px;
+  padding: 13px 14px;
+  border: 1px solid var(--line-soft);
+  border-radius: 11px;
+  background: var(--surface-2);
+}
+.wb-item.is-default {
+  border-color: var(--accent-line);
+}
+.wb-item.is-missing {
+  border-color: var(--fail-line);
+}
+.wb-item-main {
+  flex: 1 1 280px;
+  min-width: 0;
+}
+.wb-item-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.wb-item-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.wb-item-path {
+  margin-top: 4px;
+  font-family: "Cascadia Mono", Consolas, "SFMono-Regular", Menlo, monospace;
+  font-size: 11.5px;
+  color: var(--muted);
+  word-break: break-all;
+  line-height: 1.5;
+}
+.wb-item-warn {
+  margin-top: 5px;
+  font-size: 11.5px;
+  color: var(--fail);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.wb-item-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  flex-shrink: 0;
+  max-width: 100%;
+}
+.wb-btn-danger:not(:disabled):hover {
+  border-color: var(--fail-line);
+  color: var(--fail);
+  background: var(--fail-soft);
+}
+
+/* 行内改名表单 */
+.wb-rename-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  width: 100%;
+  max-width: 460px;
+  min-width: 0;
+}
+.wb-rename-input {
+  flex: 1 1 180px;
+  min-width: 0;
+  padding: 5px 9px;
+  font-size: 12.5px;
+}
+.wb-rename-err {
+  flex: 1 0 100%;
+  font-size: 11.5px;
+  color: var(--fail);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+/* 自动打开偏好卡片 */
+.wb-pref-card .card-head {
+  flex-wrap: wrap;
+}
+.wb-auto-label {
+  align-items: flex-start;
+  line-height: 1.55;
+}
+.wb-auto-label input {
+  margin-top: 3px;
+  flex: 0 0 auto;
+}
+.wb-auto-status {
+  margin-top: 2px;
+  font-size: 11.5px;
+  color: var(--warn);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+/* 连接信息卡片 */
+.wb-conn-card .card-head {
+  flex-wrap: wrap;
+}
+.wb-svc-pill {
+  white-space: nowrap;
+}
+.wb-kv-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.wb-kv {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.wb-kv-label {
+  flex: 0 0 96px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.wb-kv-val {
+  flex: 1 1 180px;
+  min-width: 0;
+  background: var(--code-bg);
+  border: 1px solid var(--line-soft);
+  border-radius: 8px;
+  padding: 6px 10px;
+  font-size: 12px;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
+.wb-kv-copy {
+  flex: 0 0 auto;
+}
+.wb-conn-disclaimer {
+  margin-top: 10px;
+}
+
+/* 键盘焦点可见 */
+#ov-workbench button:focus-visible,
+#ov-workbench select:focus-visible,
+#page-workbenches button:focus-visible,
+#page-workbenches input:focus-visible,
+#page-workbenches select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* 窄窗口自适应 */
+@media (max-width: 680px) {
+  .wb-item {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .wb-item-actions {
+    justify-content: flex-start;
+  }
+  .wb-kv {
+    flex-wrap: wrap;
+    gap: 6px 8px;
+  }
+  .wb-kv-label {
+    flex: 1 0 100%;
+  }
+  .wb-ov-actions {
+    width: 100%;
+  }
+  .wb-ov-other {
+    width: 100%;
+  }
+  .wb-ov-select {
+    flex: 1 1 140px;
+    max-width: 100%;
+  }
+}
